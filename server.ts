@@ -1,0 +1,839 @@
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+app.use(express.json({ limit: '25mb' }));
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in the server environment.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+interface LineItemInput {
+  description: string;
+  hsnOrSku?: string;
+  quantity: number;
+  unitPrice: number;
+  taxRatePercent: number;
+  lineTotal: number;
+}
+
+interface PolicyInput {
+  autoApproveLimit: number;
+  taxTolerancePercent: number;
+  requirePoNumber: boolean;
+  requireTaxId: boolean;
+  blockDuplicateInvoices: boolean;
+  blockedVendors: string[];
+}
+
+interface RuleCheckResult {
+  id: string;
+  nameEn: string;
+  nameHi: string;
+  passed: boolean;
+  severity: 'high' | 'medium' | 'low';
+  detailEn: string;
+  detailHi: string;
+}
+
+function evaluateInvoicePolicy(
+  extracted: {
+    invoiceNumber: string;
+    issueDate: string;
+    dueDate: string;
+    poNumber: string;
+    currency: string;
+    vendorName: string;
+    vendorTaxId: string;
+    subtotal: number;
+    taxAmount: number;
+    discountAmount: number;
+    totalAmount: number;
+    lineItems: LineItemInput[];
+    anomalies?: Array<{
+      code: string;
+      severity: 'high' | 'medium' | 'low';
+      messageEn: string;
+      messageHi: string;
+    }>;
+    forensics?: {
+      authenticityVerdict: 'AUTHENTIC' | 'SUSPICIOUS' | 'LIKELY_AI_OR_FAKE';
+      authenticityConfidence: number;
+      aiGenerationRisk: 'LOW' | 'MEDIUM' | 'HIGH';
+      billOriginType: 'DIGITAL_SYSTEM' | 'SCANNED_PRINTED' | 'MANUAL_HANDWRITTEN' | 'HYBRID';
+      imageQuality: 'HIGH' | 'MEDIUM' | 'LOW_PIXEL';
+      estimatedDpiOrClarity: string;
+      handwritingDetected: boolean;
+      tamperingSignals: string[];
+      forensicNotesEn: string;
+      forensicNotesHi: string;
+    };
+  },
+  policy: PolicyInput,
+  existingInvoiceNumbers: string[]
+) {
+  const checks: RuleCheckResult[] = [];
+
+  // 1. Line-item arithmetic check
+  const computedSubtotal = extracted.lineItems.reduce(
+    (sum, item) => sum + Number(item.quantity || 0) * Number(item.unitPrice || 0),
+    0
+  );
+  const subtotalDiff = Math.abs(computedSubtotal - Number(extracted.subtotal || 0));
+  const subtotalTolerance = Math.max(1, Number(extracted.subtotal || 0) * (policy.taxTolerancePercent / 100));
+  const subtotalPassed = extracted.lineItems.length === 0 ? true : subtotalDiff <= subtotalTolerance;
+
+  checks.push({
+    id: 'line_math',
+    nameEn: 'Line-Item Subtotal Verification',
+    nameHi: 'लाइन-आइटम उप-योग सत्यापन',
+    passed: subtotalPassed,
+    severity: 'high',
+    detailEn: subtotalPassed
+      ? `Computed sum (${computedSubtotal.toFixed(2)}) matches stated subtotal (${Number(extracted.subtotal || 0).toFixed(2)}).`
+      : `Line sum (${computedSubtotal.toFixed(2)}) differs from stated subtotal (${Number(extracted.subtotal || 0).toFixed(2)}) by ${subtotalDiff.toFixed(2)}.`,
+    detailHi: subtotalPassed
+      ? `गणना किया गया योग (${computedSubtotal.toFixed(2)}) चालान उप-योग (${Number(extracted.subtotal || 0).toFixed(2)}) से मेल खाता है।`
+      : `लाइन योग (${computedSubtotal.toFixed(2)}) और चालान उप-योग (${Number(extracted.subtotal || 0).toFixed(2)}) में ${subtotalDiff.toFixed(2)} का अंतर है।`,
+  });
+
+  // 2. Grand total verification
+  const expectedTotal =
+    Number(extracted.subtotal || 0) + Number(extracted.taxAmount || 0) - Number(extracted.discountAmount || 0);
+  const totalDiff = Math.abs(expectedTotal - Number(extracted.totalAmount || 0));
+  const totalTolerance = Math.max(1, Number(extracted.totalAmount || 0) * (policy.taxTolerancePercent / 100));
+  const totalPassed = totalDiff <= totalTolerance;
+
+  checks.push({
+    id: 'total_math',
+    nameEn: 'Tax & Grand Total Reconciliation',
+    nameHi: 'कर और कुल राशि मिलान',
+    passed: totalPassed,
+    severity: 'high',
+    detailEn: totalPassed
+      ? `Subtotal + Tax - Discount (${expectedTotal.toFixed(2)}) reconciles with invoice total (${Number(extracted.totalAmount || 0).toFixed(2)}).`
+      : `Expected total (${expectedTotal.toFixed(2)}) mismatches billed total (${Number(extracted.totalAmount || 0).toFixed(2)}) by ${totalDiff.toFixed(2)}.`,
+    detailHi: totalPassed
+      ? `उप-योग + कर - छूट (${expectedTotal.toFixed(2)}) कुल राशि (${Number(extracted.totalAmount || 0).toFixed(2)}) से मेल खाता है।`
+      : `अपेक्षित कुल (${expectedTotal.toFixed(2)}) और बिल राशि (${Number(extracted.totalAmount || 0).toFixed(2)}) में ${totalDiff.toFixed(2)} का अंतर है।`,
+  });
+
+  // 3. PO Number Requirement
+  const hasPo = Boolean(extracted.poNumber && extracted.poNumber.trim().length >= 3 && extracted.poNumber.trim().toLowerCase() !== 'n/a');
+  const poPassed = !policy.requirePoNumber || hasPo;
+  checks.push({
+    id: 'po_present',
+    nameEn: 'Purchase Order Reference',
+    nameHi: 'खरीद आदेश (PO) संदर्भ',
+    passed: poPassed,
+    severity: 'medium',
+    detailEn: poPassed
+      ? hasPo
+        ? `Valid Purchase Order reference detected (${extracted.poNumber}).`
+        : 'PO reference check disabled by active policy.'
+      : 'Purchase Order (PO) number is missing or unreadable on document.',
+    detailHi: poPassed
+      ? hasPo
+        ? `मान्य खरीद आदेश संदर्भ (${extracted.poNumber}) मिला।`
+        : 'सक्रिय नीति द्वारा PO जांच अक्षम है।'
+      : 'दस्तावेज़ पर खरीद आदेश (PO) नंबर अनुपस्थित या अस्पष्ट है।',
+  });
+
+  // 4. Tax ID / GSTIN Check
+  const taxIdClean = (extracted.vendorTaxId || '').trim().toUpperCase();
+  const isValidGstin = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(taxIdClean);
+  const hasAnyTaxId = taxIdClean.length >= 6 && taxIdClean !== 'N/A' && taxIdClean !== 'NONE';
+  const taxIdPassed = !policy.requireTaxId || hasAnyTaxId;
+  checks.push({
+    id: 'tax_id',
+    nameEn: 'Vendor Tax ID / GSTIN Format',
+    nameHi: 'विक्रेता टैक्स आईडी / GSTIN प्रारूप',
+    passed: taxIdPassed,
+    severity: 'medium',
+    detailEn: taxIdPassed
+      ? isValidGstin
+        ? `Verified 15-character Indian GSTIN (${taxIdClean}).`
+        : hasAnyTaxId
+          ? `Tax registration ID recorded (${taxIdClean}).`
+          : 'Tax ID verification disabled by active policy.'
+      : 'Vendor Tax ID / GSTIN is missing from the invoice header.',
+    detailHi: taxIdPassed
+      ? isValidGstin
+        ? `सत्यापित 15-अंकीय GSTIN (${taxIdClean})।`
+        : hasAnyTaxId
+          ? `टैक्स पंजीकरण आईडी दर्ज (${taxIdClean})।`
+          : 'सक्रिय नीति द्वारा टैक्स आईडी जांच अक्षम है।'
+      : 'चालान हेडर में विक्रेता टैक्स आईडी / GSTIN अनुपस्थित है।',
+  });
+
+  // 5. Duplicate Invoice Number Check
+  const normalizedInv = (extracted.invoiceNumber || '').trim().toLowerCase();
+  const isDuplicate =
+    policy.blockDuplicateInvoices &&
+    normalizedInv.length > 0 &&
+    existingInvoiceNumbers.some((existing) => existing.trim().toLowerCase() === normalizedInv);
+
+  checks.push({
+    id: 'duplicate_check',
+    nameEn: 'Duplicate Invoice Guard',
+    nameHi: 'डुप्लिकेट चालान जांच',
+    passed: !isDuplicate,
+    severity: 'high',
+    detailEn: isDuplicate
+      ? `Invoice number "${extracted.invoiceNumber}" already exists in the processed ledger.`
+      : `No duplicate record found for "${extracted.invoiceNumber || 'document'}".`,
+    detailHi: isDuplicate
+      ? `चालान संख्या "${extracted.invoiceNumber}" पहले से ही लेज़र में मौजूद है।`
+      : `"${extracted.invoiceNumber || 'दस्तावेज़'}" के लिए कोई डुप्लिकेट रिकॉर्ड नहीं मिला।`,
+  });
+
+  // 6. Blocked Vendor Watchlist
+  const vendorLower = (extracted.vendorName || '').trim().toLowerCase();
+  const matchedBlocked = policy.blockedVendors.find(
+    (b) => b.trim().length > 0 && vendorLower.includes(b.trim().toLowerCase())
+  );
+  checks.push({
+    id: 'vendor_watchlist',
+    nameEn: 'Approved Vendor Screening',
+    nameHi: 'स्वीकृत विक्रेता जांच',
+    passed: !matchedBlocked,
+    severity: 'high',
+    detailEn: matchedBlocked
+      ? `Vendor "${extracted.vendorName}" matched restricted watchlist entry "${matchedBlocked}".`
+      : `Vendor "${extracted.vendorName || 'Unknown'}" cleared watchlist screening.`,
+    detailHi: matchedBlocked
+      ? `विक्रेता "${extracted.vendorName}" प्रतिबंधित सूची प्रविष्टि "${matchedBlocked}" से मेल खाता है।`
+      : `विक्रेता "${extracted.vendorName || 'अज्ञात'}" ने विक्रेता जांच उत्तीर्ण की।`,
+  });
+
+  // 7. Auto-Approval Financial Threshold
+  const totalVal = Number(extracted.totalAmount || 0);
+  const withinLimit = totalVal <= Number(policy.autoApproveLimit || 0);
+  checks.push({
+    id: 'amount_threshold',
+    nameEn: 'Auto-Approval Spend Threshold',
+    nameHi: 'स्वचालित स्वीकृति व्यय सीमा',
+    passed: withinLimit,
+    severity: 'medium',
+    detailEn: withinLimit
+      ? `Total (${extracted.currency} ${totalVal.toLocaleString()}) is within the ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} auto-approval limit.`
+      : `Total (${extracted.currency} ${totalVal.toLocaleString()}) exceeds the ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} auto-approval threshold.`,
+    detailHi: withinLimit
+      ? `कुल राशि (${extracted.currency} ${totalVal.toLocaleString()}) ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा के भीतर है।`
+      : `कुल राशि (${extracted.currency} ${totalVal.toLocaleString()}) ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा से अधिक है।`,
+  });
+
+  // 8. AI Image Recognition & Document Authenticity Forensics
+  const forensics = extracted.forensics;
+  const isFakeOrAi =
+    forensics?.authenticityVerdict === 'LIKELY_AI_OR_FAKE' ||
+    forensics?.aiGenerationRisk === 'HIGH';
+  const isSuspiciousDoc =
+    forensics?.authenticityVerdict === 'SUSPICIOUS' ||
+    forensics?.aiGenerationRisk === 'MEDIUM';
+
+  if (forensics) {
+    const authPassed = !isFakeOrAi && !isSuspiciousDoc;
+    checks.push({
+      id: 'authenticity_forensics',
+      nameEn: 'AI Authenticity & Forgery Forensics',
+      nameHi: 'AI प्रामाणिकता और जालसाजी जांच',
+      passed: authPassed,
+      severity: isFakeOrAi ? 'high' : 'medium',
+      detailEn: isFakeOrAi
+        ? `Document flagged as likely AI-generated or forged (${forensics.authenticityConfidence}% confidence): ${forensics.tamperingSignals?.slice(0, 2).join('; ') || forensics.forensicNotesEn}`
+        : isSuspiciousDoc
+          ? `Visual tampering or scan irregularities detected (${forensics.authenticityConfidence}% confidence): ${forensics.forensicNotesEn}`
+          : `Verified authentic ${forensics.billOriginType.toLowerCase().replace(/_/g, ' ')} bill (${forensics.authenticityConfidence}% authenticity confidence, ${forensics.imageQuality.toLowerCase().replace(/_/g, ' ')} clarity).`,
+      detailHi: isFakeOrAi
+        ? `दस्तावेज़ संभावित रूप से AI-जनित या नकली चिह्नित (${forensics.authenticityConfidence}% विश्वास): ${forensics.forensicNotesHi}`
+        : isSuspiciousDoc
+          ? `दस्तावेज़ में संदिग्ध विज़ुअल संकेत मिले (${forensics.authenticityConfidence}% विश्वास): ${forensics.forensicNotesHi}`
+          : `प्रामाणिक दस्तावेज़ सत्यापित (${forensics.authenticityConfidence}% विश्वास)। ${forensics.forensicNotesHi}`,
+    });
+  }
+
+  const hasHighFailure =
+    checks.some((c) => !c.passed && c.severity === 'high') ||
+    (extracted.anomalies || []).some((a) => a.severity === 'high') ||
+    isFakeOrAi;
+  const hasMediumFailure =
+    checks.some((c) => !c.passed && c.severity === 'medium') ||
+    (extracted.anomalies || []).some((a) => a.severity === 'medium') ||
+    isSuspiciousDoc;
+
+  let decision: 'APPROVE' | 'REVIEW' | 'REJECT' = 'APPROVE';
+  let decisionReasonEn = 'All arithmetic, authenticity, compliance, and spend threshold checks passed.';
+  let decisionReasonHi = 'सभी गणितीय, प्रामाणिकता, अनुपालन और व्यय सीमा जांच उत्तीर्ण हो गईं।';
+
+  if (isDuplicate || matchedBlocked || !totalPassed || !subtotalPassed || isFakeOrAi) {
+    decision = 'REJECT';
+    const failedHigh = checks.filter((c) => !c.passed && c.severity === 'high').map((c) => c.nameEn);
+    decisionReasonEn = `Rejected due to critical failure: ${failedHigh.join(', ') || 'Document forgery or anomaly detected'}.`;
+    const failedHighHi = checks.filter((c) => !c.passed && c.severity === 'high').map((c) => c.nameHi);
+    decisionReasonHi = `गंभीर त्रुटि के कारण अस्वीकृत: ${failedHighHi.join(', ') || 'दस्तावेज़ विसंगति'}।`;
+  } else if (hasHighFailure || hasMediumFailure) {
+    decision = 'REVIEW';
+    const failedList = checks.filter((c) => !c.passed).map((c) => c.nameEn);
+    decisionReasonEn = `Flagged for manual finance review: ${failedList.join(', ') || 'Document requires verification'}.`;
+    const failedListHi = checks.filter((c) => !c.passed).map((c) => c.nameHi);
+    decisionReasonHi = `मैन्युअल समीक्षा के लिए चिह्नित: ${failedListHi.join(', ') || 'सत्यापन आवश्यक'}।`;
+  }
+
+  return {
+    decision,
+    decisionReasonEn,
+    decisionReasonHi,
+    ruleChecks: checks,
+    computedSubtotal: Number(computedSubtotal.toFixed(2)),
+    expectedTotal: Number(expectedTotal.toFixed(2)),
+  };
+}
+
+app.post('/api/invoices/analyze', async (req, res) => {
+  try {
+    const {
+      fileName,
+      mimeType,
+      fileBase64,
+      enhancedImageBase64,
+      pixelTelemetry,
+      policy,
+      existingInvoiceNumbers = [],
+    } = req.body;
+
+    if (!fileBase64 || !mimeType) {
+      return res.status(400).json({ error: 'Missing fileBase64 or mimeType in request body.' });
+    }
+
+    const ai = getGeminiClient();
+
+    const telemetryHint = pixelTelemetry
+      ? `\nMeasured client pixel/PDF telemetry: ${pixelTelemetry.width}x${pixelTelemetry.height}px (${pixelTelemetry.megapixels} MP), sharpness score ${pixelTelemetry.sharpnessScore}/100, vector text present: ${pixelTelemetry.hasVectorText}, pages: ${pixelTelemetry.pageCount}.`
+      : '';
+
+    const prompt = `You are a high-precision financial document OCR, manual-bill reader, and forensic authenticity recognition engine.
+Analyze the attached source invoice (${fileName || 'invoice.pdf'}).${telemetryHint}
+${enhancedImageBase64 ? 'A second contrast-enhanced raster image of page 1 is attached solely to aid reading degraded, low-pixel, or handwritten ink—always evaluate visual authenticity from the primary unmodified document.' : ''}
+
+Extraction & Forensic Rules:
+1. Extract exact numbers, invoice number, PO number, vendor details, dates, and line items as printed or handwritten on the bill. Do NOT silently fix math mistakes—if line items or totals do not add up, extract the exact printed numbers and report an anomaly.
+2. Support **Manual / Handwritten Bills** inside PDFs or images (carbon-copy cash memos, shopkeeper pads, handwritten quantities/rates/totals, rubber stamps). Read cursive or pen digits carefully, set billOriginType="MANUAL_HANDWRITTEN", and handwritingDetected=true.
+3. Support **Low-Pixel / Blurry Scans**: carefully reconstruct degraded characters using visual context and column alignment; reflect genuine legibility uncertainty in confidenceScores and set imageQuality="LOW_PIXEL".
+4. Perform **AI Image Recognition & Authenticity Forensics**:
+   - Inspect for AI-generated / synthetically fabricated invoice cues (garbled/melted micro-glyphs, impossible warped characters, synthetic diffusion paper texture, hallucinated nonsense addresses/tax IDs) or digital tampering (mismatched font kerning/weight on totals, pasted white-box overlays, different JPEG compression noise around amounts/dates, cloned stamps).
+   - Set authenticityVerdict to "AUTHENTIC", "SUSPICIOUS", or "LIKELY_AI_OR_FAKE", aiGenerationRisk to "LOW" | "MEDIUM" | "HIGH", and list concrete tamperingSignals if any exist (empty array [] when clean).
+   - Do NOT mark a genuine handwritten/manual bill or honest low-DPI camera scan as AI-generated unless real synthetic/tampering artifacts exist.
+5. Normalize dates to YYYY-MM-DD when possible. For currency, return the 3-letter ISO code (e.g. INR, USD, EUR, GBP; infer INR if ₹, Rs., or Indian GSTIN is present).
+6. Provide realistic per-section confidence scores (0-100) and concise 2-sentence summaries plus forensic notes in both English and natural Hindi Devanagari.
+7. Categorize spend into one of: Cloud & Infrastructure, Hardware & Equipment, Logistics & Freight, Legal & Compliance, Marketing & SaaS, Office & Operations.`;
+
+    const parts: any[] = [
+      {
+        inlineData: {
+          mimeType,
+          data: fileBase64,
+        },
+      },
+    ];
+
+    if (enhancedImageBase64) {
+      parts.push({
+        inlineData: {
+          mimeType: 'image/png',
+          data: enhancedImageBase64,
+        },
+      });
+    }
+
+    parts.push({ text: prompt });
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: { parts },
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            invoiceNumber: { type: Type.STRING },
+            issueDate: { type: Type.STRING },
+            dueDate: { type: Type.STRING },
+            poNumber: { type: Type.STRING },
+            currency: { type: Type.STRING },
+            vendorName: { type: Type.STRING },
+            vendorTaxId: { type: Type.STRING },
+            vendorAddress: { type: Type.STRING },
+            vendorEmail: { type: Type.STRING },
+            buyerName: { type: Type.STRING },
+            buyerTaxId: { type: Type.STRING },
+            paymentTerms: { type: Type.STRING },
+            category: { type: Type.STRING },
+            subtotal: { type: Type.NUMBER },
+            taxAmount: { type: Type.NUMBER },
+            discountAmount: { type: Type.NUMBER },
+            totalAmount: { type: Type.NUMBER },
+            lineItems: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  description: { type: Type.STRING },
+                  hsnOrSku: { type: Type.STRING },
+                  quantity: { type: Type.NUMBER },
+                  unitPrice: { type: Type.NUMBER },
+                  taxRatePercent: { type: Type.NUMBER },
+                  lineTotal: { type: Type.NUMBER },
+                },
+                required: ['description', 'quantity', 'unitPrice', 'lineTotal'],
+              },
+            },
+            confidenceScores: {
+              type: Type.OBJECT,
+              properties: {
+                overall: { type: Type.NUMBER },
+                vendor: { type: Type.NUMBER },
+                amounts: { type: Type.NUMBER },
+                lineItems: { type: Type.NUMBER },
+                taxId: { type: Type.NUMBER },
+              },
+              required: ['overall', 'vendor', 'amounts', 'lineItems', 'taxId'],
+            },
+            forensics: {
+              type: Type.OBJECT,
+              properties: {
+                authenticityVerdict: { type: Type.STRING },
+                authenticityConfidence: { type: Type.NUMBER },
+                aiGenerationRisk: { type: Type.STRING },
+                billOriginType: { type: Type.STRING },
+                imageQuality: { type: Type.STRING },
+                estimatedDpiOrClarity: { type: Type.STRING },
+                handwritingDetected: { type: Type.BOOLEAN },
+                tamperingSignals: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                forensicNotesEn: { type: Type.STRING },
+                forensicNotesHi: { type: Type.STRING },
+              },
+              required: [
+                'authenticityVerdict',
+                'authenticityConfidence',
+                'aiGenerationRisk',
+                'billOriginType',
+                'imageQuality',
+                'estimatedDpiOrClarity',
+                'handwritingDetected',
+                'tamperingSignals',
+                'forensicNotesEn',
+                'forensicNotesHi',
+              ],
+            },
+            anomalies: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  code: { type: Type.STRING },
+                  severity: { type: Type.STRING },
+                  messageEn: { type: Type.STRING },
+                  messageHi: { type: Type.STRING },
+                },
+                required: ['code', 'severity', 'messageEn', 'messageHi'],
+              },
+            },
+            summaryEn: { type: Type.STRING },
+            summaryHi: { type: Type.STRING },
+          },
+          required: [
+            'invoiceNumber',
+            'vendorName',
+            'currency',
+            'subtotal',
+            'taxAmount',
+            'totalAmount',
+            'lineItems',
+            'confidenceScores',
+            'forensics',
+            'summaryEn',
+            'summaryHi',
+          ],
+        },
+      },
+    });
+
+    const rawText = (response.text ?? '{}').trim();
+    const extracted = JSON.parse(rawText);
+
+    const normalizedForensics = extracted.forensics
+      ? {
+          authenticityVerdict: ['AUTHENTIC', 'SUSPICIOUS', 'LIKELY_AI_OR_FAKE'].includes(
+            extracted.forensics.authenticityVerdict
+          )
+            ? extracted.forensics.authenticityVerdict
+            : 'AUTHENTIC',
+          authenticityConfidence: Math.min(
+            100,
+            Math.max(0, Number(extracted.forensics.authenticityConfidence || 90))
+          ),
+          aiGenerationRisk: ['LOW', 'MEDIUM', 'HIGH'].includes(extracted.forensics.aiGenerationRisk)
+            ? extracted.forensics.aiGenerationRisk
+            : 'LOW',
+          billOriginType: [
+            'DIGITAL_SYSTEM',
+            'SCANNED_PRINTED',
+            'MANUAL_HANDWRITTEN',
+            'HYBRID',
+          ].includes(extracted.forensics.billOriginType)
+            ? extracted.forensics.billOriginType
+            : 'DIGITAL_SYSTEM',
+          imageQuality: ['HIGH', 'MEDIUM', 'LOW_PIXEL'].includes(extracted.forensics.imageQuality)
+            ? extracted.forensics.imageQuality
+            : pixelTelemetry?.isLowPixel
+              ? 'LOW_PIXEL'
+              : 'HIGH',
+          estimatedDpiOrClarity: extracted.forensics.estimatedDpiOrClarity || 'Standard clarity',
+          handwritingDetected: Boolean(extracted.forensics.handwritingDetected),
+          tamperingSignals: Array.isArray(extracted.forensics.tamperingSignals)
+            ? extracted.forensics.tamperingSignals
+            : [],
+          forensicNotesEn: extracted.forensics.forensicNotesEn || '',
+          forensicNotesHi: extracted.forensics.forensicNotesHi || '',
+          pixelTelemetry: pixelTelemetry || undefined,
+        }
+      : undefined;
+
+    const activePolicy: PolicyInput = policy || {
+      autoApproveLimit: 100000,
+      taxTolerancePercent: 1,
+      requirePoNumber: true,
+      requireTaxId: true,
+      blockDuplicateInvoices: true,
+      blockedVendors: ['ShellCorp Logistics', 'Apex Unverified Ltd'],
+    };
+
+    const evaluation = evaluateInvoicePolicy(
+      { ...extracted, forensics: normalizedForensics },
+      activePolicy,
+      existingInvoiceNumbers
+    );
+
+    res.json({
+      extracted: {
+        ...extracted,
+        discountAmount: Number(extracted.discountAmount || 0),
+        poNumber: extracted.poNumber || '',
+        vendorTaxId: extracted.vendorTaxId || '',
+        forensics: normalizedForensics,
+        anomalies: (extracted.anomalies || []).map((a: any) => ({
+          ...a,
+          severity: ['high', 'medium', 'low'].includes(a.severity) ? a.severity : 'medium',
+        })),
+      },
+      evaluation,
+    });
+  } catch (err: any) {
+    console.error('Invoice analysis error:', err);
+    const status = err?.status || 500;
+    res.status(status).json({
+      error: err?.message || 'Failed to analyze invoice document.',
+    });
+  }
+});
+
+app.post('/api/invoices/re-evaluate', (req, res) => {
+  try {
+    const { invoice, policy, existingInvoiceNumbers = [] } = req.body;
+    if (!invoice || !policy) {
+      return res.status(400).json({ error: 'Missing invoice or policy payload.' });
+    }
+    const evaluation = evaluateInvoicePolicy(invoice, policy, existingInvoiceNumbers);
+    res.json({ evaluation });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to re-evaluate invoice.' });
+  }
+});
+
+function extractGroundingSources(response: any): Array<{ title: string; uri: string }> {
+  const chunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+  if (!Array.isArray(chunks)) return [];
+  const seen = new Set<string>();
+  const sources: Array<{ title: string; uri: string }> = [];
+  for (const chunk of chunks) {
+    const uri = chunk?.web?.uri;
+    const title = chunk?.web?.title || uri;
+    if (typeof uri === 'string' && uri.startsWith('http') && !seen.has(uri)) {
+      seen.add(uri);
+      sources.push({ title: String(title), uri });
+    }
+  }
+  return sources;
+}
+
+app.post('/api/chat', async (req, res) => {
+  try {
+    const {
+      messages,
+      activeInvoice,
+      ledgerSummary,
+      policy,
+      language = 'en',
+      useSearchGrounding = false,
+    } = req.body;
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: 'Messages array is required.' });
+    }
+
+    const ai = getGeminiClient();
+
+    const systemInstruction = `You are VeriLedger Copilot, an expert Accounts Payable Auditor and Financial Systems Engineer.
+You assist finance teams and developers inspecting extracted PDF invoices, line-item math, GST/tax compliance, and approval decisions.
+Current UI language preference: ${language === 'hi' ? 'Hindi (हिन्दी - respond in clear, natural Hindi Devanagari with financial terms where helpful)' : 'English'}. If the user explicitly writes in Hindi or asks for Hindi/English translation, honor their request accurately.
+
+Active Policy Rules:
+${JSON.stringify(policy || {}, null, 2)}
+
+Currently Inspected Invoice Context:
+${activeInvoice ? JSON.stringify(activeInvoice, null, 2) : 'No single invoice selected yet.'}
+
+Ledger Summary:
+${ledgerSummary ? JSON.stringify(ledgerSummary, null, 2) : 'N/A'}
+
+Instructions:
+- Be concise, accurate, and grounded strictly in the provided invoice numbers, rule checks, and policy thresholds.
+- Use plain structured text or bullet points—never invent numbers that are not in the invoice context.`;
+
+    const latestMessage = messages[messages.length - 1]?.content || '';
+    const historyContext = messages
+      .slice(0, -1)
+      .slice(-8)
+      .map((m: { role: string; content: string }) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+      .join('\n\n');
+
+    const fullPrompt = historyContext
+      ? `Previous conversation:\n${historyContext}\n\nUser: ${latestMessage}`
+      : latestMessage;
+
+    const config: Record<string, any> = {
+      systemInstruction,
+    };
+    if (useSearchGrounding) {
+      config.tools = [{ googleSearch: {} }];
+    }
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: fullPrompt,
+      config,
+    });
+
+    const sources = useSearchGrounding ? extractGroundingSources(response) : [];
+
+    res.json({
+      reply: response.text || 'Unable to generate a response.',
+      sources,
+    });
+  } catch (err: any) {
+    console.error('Chat error:', err);
+    res.status(err?.status || 500).json({
+      error: err?.message || 'Copilot request failed.',
+    });
+  }
+});
+
+app.post('/api/verify-vendor', async (req, res) => {
+  try {
+    const { vendorName, vendorTaxId, vendorAddress, language = 'en' } = req.body;
+    if (!vendorName) {
+      return res.status(400).json({ error: 'vendorName is required.' });
+    }
+
+    const ai = getGeminiClient();
+    const prompt =
+      language === 'hi'
+        ? `इस चालान विक्रेता की ऑनलाइन प्रामाणिकता और पंजीकरण संदर्भ की जांच करें:
+विक्रेता का नाम: ${vendorName}
+टैक्स आईडी / GSTIN: ${vendorTaxId || 'अनुपलब्ध'}
+पता: ${vendorAddress || 'अनुपलब्ध'}
+
+कृपया संक्षिप्त 3-4 बुलेट बिंदुओं में हिंदी (देवनागरी) में उत्तर दें:
+1. क्या इस कंपनी की सत्यापित वेबसाइट या कॉर्पोरेट उपस्थिति मौजूद है
+2. स्थान/पता और GST/टैक्स अनुपालन संदर्भ
+3. वित्त टीम के लिए जोखिम या अनुशंसित जांच`
+        : `Verify the online corporate presence and compliance context for this invoice vendor:
+Vendor Name: ${vendorName}
+Tax ID / GSTIN: ${vendorTaxId || 'Not provided'}
+Address: ${vendorAddress || 'Not provided'}
+
+Provide a concise 3-4 bullet audit summary covering:
+1. Verified corporate website or public registry footprint
+2. Location/address consistency and GSTIN/tax registration context
+3. Any compliance advisories or recommended AP verification steps`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+      },
+    });
+
+    const sources = extractGroundingSources(response);
+    res.json({
+      summary: response.text || 'Verification completed.',
+      sources,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('Vendor verification error:', err);
+    res.status(err?.status || 500).json({
+      error: err?.message || 'Vendor web verification failed.',
+    });
+  }
+});
+
+app.post('/api/transcribe', async (req, res) => {
+  try {
+    const { audioBase64, mimeType = 'audio/webm' } = req.body;
+    if (!audioBase64) {
+      return res.status(400).json({ error: 'audioBase64 is required.' });
+    }
+
+    const ai = getGeminiClient();
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.5-transcribe',
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType,
+              data: audioBase64,
+            },
+          },
+          {
+            text: 'Transcribe this spoken audio accurately and concisely. Preserve invoice numbers, GSTIN codes, currency amounts, and English or Hindi words as spoken. Return only the transcription text.',
+          },
+        ],
+      },
+    });
+
+    res.json({
+      text: (response.text || '').trim(),
+    });
+  } catch (err: any) {
+    console.error('Audio transcription error:', err);
+    res.status(err?.status || 500).json({
+      error: err?.message || 'Audio transcription failed.',
+    });
+  }
+});
+
+app.get('/api/maps/config', (_req, res) => {
+  const apiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
+  res.json({ apiKey });
+});
+
+app.post('/api/maps/geocode', async (req, res) => {
+  try {
+    const { address } = req.body;
+    if (!address || typeof address !== 'string' || !address.trim()) {
+      return res.status(400).json({ error: 'address is required.' });
+    }
+
+    const mapsKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY;
+    if (!mapsKey) {
+      return res.status(503).json({ error: 'Google Maps API key is not configured.' });
+    }
+
+    const encodedAddress = encodeURIComponent(address.trim());
+    const geocodeRes = await fetch(
+      `https://geocode.googleapis.com/v4/geocode/address/${encodedAddress}?regionCode=in`,
+      {
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': mapsKey,
+          'X-Goog-FieldMask': 'results.placeId,results.location,results.formattedAddress',
+          'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
+        },
+      }
+    );
+
+    const payload: any = await geocodeRes.json().catch(() => ({}));
+
+    if (
+      geocodeRes.status === 429 ||
+      payload?.error?.status === 'RESOURCE_EXHAUSTED' ||
+      payload?.status === 'OVER_QUERY_LIMIT'
+    ) {
+      return res.status(429).json({
+        quotaExceeded: true,
+        error: 'Google Maps geocoding quota exceeded.',
+      });
+    }
+
+    if (!geocodeRes.ok) {
+      return res.status(geocodeRes.status).json({
+        error: payload?.error?.message || 'Geocoding request failed.',
+      });
+    }
+
+    const first = Array.isArray(payload?.results) ? payload.results[0] : null;
+    if (!first?.location) {
+      return res.status(404).json({ error: 'No coordinates resolved for this address.' });
+    }
+
+    res.json({
+      placeId: first.placeId || '',
+      formattedAddress: first.formattedAddress || address,
+      location: {
+        lat: Number(first.location.latitude),
+        lng: Number(first.location.longitude),
+      },
+    });
+  } catch (err: any) {
+    console.error('Geocode proxy error:', err);
+    res.status(500).json({ error: err?.message || 'Failed to geocode vendor address.' });
+  }
+});
+
+async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`VeriLedger server running at http://localhost:${PORT}`);
+  });
+}
+
+startServer();

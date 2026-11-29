@@ -1,0 +1,6 @@
+{
+  "name": "VeriLedger Invoice Intelligence",
+  "description": "End-to-end PDF invoice extraction, mathematical verification, automated approval decisioning, analytics, bilingual EN/HI workspace, and AI audit copilot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

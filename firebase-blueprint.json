@@ -1,0 +1,336 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated workspace user profile metadata without PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated private user PII such as verified email address.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "createdAt", "updatedAt"]
+    },
+    "PolicyDocument": {
+      "title": "PolicyDocument",
+      "description": "User-scoped automated invoice approval policy configuration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "autoApproveLimit": {
+          "type": "number"
+        },
+        "taxTolerancePercent": {
+          "type": "number"
+        },
+        "requirePoNumber": {
+          "type": "boolean"
+        },
+        "requireTaxId": {
+          "type": "boolean"
+        },
+        "blockDuplicateInvoices": {
+          "type": "boolean"
+        },
+        "blockedVendors": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "autoApproveLimit",
+        "taxTolerancePercent",
+        "requirePoNumber",
+        "requireTaxId",
+        "blockDuplicateInvoices",
+        "blockedVendors",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "InvoiceDocument": {
+      "title": "InvoiceDocument",
+      "description": "Structured extracted invoice metadata, forensics, rule trace, and audit decisions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["application/pdf", "image/png", "image/jpeg", "image/webp"],
+          "maxLength": 64
+        },
+        "uploadedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "processingMs": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["uploaded", "sample", "ledger"],
+          "maxLength": 20
+        },
+        "invoiceNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "issueDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dueDate": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "poNumber": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "vendorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "vendorTaxId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "vendorAddress": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "vendorEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "buyerName": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "buyerTaxId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "paymentTerms": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "subtotal": {
+          "type": "number"
+        },
+        "taxAmount": {
+          "type": "number"
+        },
+        "discountAmount": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "computedSubtotal": {
+          "type": "number"
+        },
+        "expectedTotal": {
+          "type": "number"
+        },
+        "lineItems": {
+          "type": "array"
+        },
+        "confidenceScores": {
+          "type": "object"
+        },
+        "anomalies": {
+          "type": "array"
+        },
+        "ruleChecks": {
+          "type": "array"
+        },
+        "forensics": {
+          "type": "object"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["APPROVE", "REVIEW", "REJECT"],
+          "maxLength": 16
+        },
+        "manualOverride": {
+          "type": "string",
+          "enum": ["APPROVE", "REVIEW", "REJECT"],
+          "maxLength": 16
+        },
+        "auditNote": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "decisionReasonEn": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "decisionReasonHi": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "summaryEn": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "summaryHi": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "fileName",
+        "mimeType",
+        "uploadedAt",
+        "processingMs",
+        "source",
+        "invoiceNumber",
+        "issueDate",
+        "dueDate",
+        "poNumber",
+        "currency",
+        "vendorName",
+        "vendorTaxId",
+        "vendorAddress",
+        "vendorEmail",
+        "buyerName",
+        "buyerTaxId",
+        "paymentTerms",
+        "category",
+        "subtotal",
+        "taxAmount",
+        "discountAmount",
+        "totalAmount",
+        "computedSubtotal",
+        "expectedTotal",
+        "lineItems",
+        "confidenceScores",
+        "anomalies",
+        "ruleChecks",
+        "decision",
+        "decisionReasonEn",
+        "decisionReasonHi",
+        "summaryEn",
+        "summaryHi",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User workspace root profile document."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated private PII document storing user email."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PolicyDocument" },
+      "description": "User-owned invoice approval policy configuration."
+    },
+    "/users/{userId}/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/InvoiceDocument" },
+      "description": "User-owned processed invoice records with extracted metadata, forensics, and decisions."
+    }
+  }
+}
