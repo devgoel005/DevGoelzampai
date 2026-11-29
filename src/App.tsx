@@ -14,7 +14,9 @@ import {
 import {
   AppView,
   DecisionStatus,
+  FxRatesSnapshot,
   InvoiceRecord,
+  InvoiceScope,
   Language,
   PolicyConfig,
   ThemeMode,
@@ -28,7 +30,9 @@ import {
 import { inspectUploadedDocument } from './utils/documentInspector';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { DashboardView, getInvoiceScope } from './components/DashboardView';
 import { WorkbenchView } from './components/WorkbenchView';
+import { InternationalView } from './components/InternationalView';
 import { InvoiceDetailsView } from './components/InvoiceDetailsView';
 import { LedgerView } from './components/LedgerView';
 import { PolicyView } from './components/PolicyView';
@@ -90,7 +94,8 @@ export default function App() {
     return list[0]?.id || '';
   });
   const [policy, setPolicy] = useState<PolicyConfig>(loadStoredPolicy);
-  const [activeView, setActiveView] = useState<AppView>('workbench');
+  const [activeView, setActiveView] = useState<AppView>('dashboard');
+  const [workspaceScope, setWorkspaceScope] = useState<InvoiceScope>('national');
   const [language, setLanguage] = useState<Language>(() => {
     const saved = localStorage.getItem(STORAGE_LANG_KEY);
     return saved === 'hi' ? 'hi' : 'en';
@@ -99,6 +104,9 @@ export default function App() {
     const saved = localStorage.getItem(STORAGE_THEME_KEY);
     return saved === 'dark' ? 'dark' : 'light';
   });
+  const [fxRates, setFxRates] = useState<FxRatesSnapshot | null>(null);
+  const [fxLoading, setFxLoading] = useState(false);
+  const [fxError, setFxError] = useState<string | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -133,6 +141,27 @@ export default function App() {
     const onQuota = () => setQuotaExceeded(true);
     window.addEventListener('gmp-quota-exceeded', onQuota);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
+
+  const fetchLiveFx = async (forceRefresh = false) => {
+    setFxLoading(true);
+    setFxError(null);
+    try {
+      const res = await fetch(`/api/fx/rates${forceRefresh ? '?refresh=1' : ''}`);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to fetch live exchange rates.');
+      }
+      setFxRates(data);
+    } catch (err: any) {
+      setFxError(err?.message || 'Unable to load live Google FX rates.');
+    } finally {
+      setFxLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchLiveFx(false);
   }, []);
 
   // Smooth inertial scrolling via Lenis (respects prefers-reduced-motion)
@@ -333,6 +362,28 @@ export default function App() {
     };
   }, [activeInvoice?.id, activeInvoice?.pdfUrl]);
 
+  const handleSelectView = (view: AppView) => {
+    setActiveView(view);
+    if (view === 'international') {
+      setWorkspaceScope('international');
+    } else if (view === 'workbench') {
+      setWorkspaceScope('national');
+    }
+  };
+
+  const handleSwitchScope = (scope: InvoiceScope) => {
+    setWorkspaceScope(scope);
+    if (scope === 'international') {
+      setActiveView('international');
+      const firstIntl = invoices.find((inv) => getInvoiceScope(inv) === 'international');
+      if (firstIntl) setActiveInvoiceId(firstIntl.id);
+    } else {
+      setActiveView('workbench');
+      const firstNat = invoices.find((inv) => getInvoiceScope(inv) === 'national');
+      if (firstNat) setActiveInvoiceId(firstNat.id);
+    }
+  };
+
   const analyzeBase64Document = async (params: {
     fileName: string;
     mimeType: string;
@@ -340,10 +391,13 @@ export default function App() {
     pdfUrl: string;
     blob: Blob;
     source: 'uploaded' | 'sample';
+    targetView?: AppView;
   }) => {
     setIsAnalyzing(true);
     setErrorMsg(null);
-    setActiveView('workbench');
+    if (params.targetView) {
+      handleSelectView(params.targetView);
+    }
     const startedAt = performance.now();
 
     try {
@@ -357,6 +411,8 @@ export default function App() {
           mimeType: params.mimeType,
           fileBase64: params.base64,
           enhancedImageBase64: inspection?.enhancedImageBase64,
+          enhancedImageMimeType: inspection?.enhancedImageMimeType,
+          extractedPdfText: inspection?.extractedPdfText,
           pixelTelemetry: inspection?.telemetry,
           policy,
           existingInvoiceNumbers: existingNumbers,
@@ -364,13 +420,24 @@ export default function App() {
         }),
       });
 
-      const data = await res.json();
+      const rawRespText = await res.text();
+      let data: any = {};
+      try {
+        data = rawRespText ? JSON.parse(rawRespText) : {};
+      } catch {
+        data = { error: rawRespText || `Server error (${res.status}) while analyzing invoice.` };
+      }
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to analyze invoice.');
+        throw new Error(data?.error || `Failed to analyze invoice (${res.status}).`);
       }
 
       const elapsed = Math.round(performance.now() - startedAt);
       const { extracted, evaluation } = data;
+      const detectedCurrency = String(extracted.currency || 'INR').toUpperCase();
+      const detectedScope: InvoiceScope =
+        extracted.scope === 'international' || detectedCurrency !== 'INR'
+          ? 'international'
+          : 'national';
 
       const safeId = sanitizeId(`inv-${Date.now()}`, 'inv');
       const newRecord: InvoiceRecord = {
@@ -381,11 +448,12 @@ export default function App() {
         uploadedAt: new Date().toISOString(),
         processingMs: elapsed,
         source: params.source,
+        scope: detectedScope,
         invoiceNumber: extracted.invoiceNumber || `INV-${Date.now().toString().slice(-5)}`,
         issueDate: extracted.issueDate || new Date().toISOString().slice(0, 10),
         dueDate: extracted.dueDate || '',
         poNumber: extracted.poNumber || '',
-        currency: extracted.currency || 'INR',
+        currency: detectedCurrency,
         vendorName: extracted.vendorName || 'Unknown Vendor',
         vendorTaxId: extracted.vendorTaxId || '',
         vendorAddress: extracted.vendorAddress || '',
@@ -400,6 +468,7 @@ export default function App() {
         totalAmount: Number(extracted.totalAmount || 0),
         computedSubtotal: evaluation.computedSubtotal,
         expectedTotal: evaluation.expectedTotal,
+        fxConversion: extracted.fxConversion,
         lineItems: extracted.lineItems || [],
         confidenceScores: extracted.confidenceScores || {
           overall: 90,
@@ -420,6 +489,10 @@ export default function App() {
 
       setInvoices((prev) => [newRecord, ...prev]);
       setActiveInvoiceId(newRecord.id);
+      setWorkspaceScope(detectedScope);
+      if (!params.targetView) {
+        setActiveView(detectedScope === 'international' ? 'international' : 'workbench');
+      }
 
       if (user && profileReady) {
         const docPath = `users/${user.uid}/invoices/${newRecord.id}`;
@@ -439,9 +512,24 @@ export default function App() {
     }
   };
 
-  const handleUploadFile = async (file: File) => {
+  const resolveUploadMimeType = (file: File): string => {
+    const raw = (file.type || '').toLowerCase();
+    if (raw === 'application/x-pdf') return 'application/pdf';
+    if (['application/pdf', 'image/png', 'image/jpeg', 'image/webp'].includes(raw)) {
+      return raw;
+    }
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.pdf')) return 'application/pdf';
+    if (lowerName.endsWith('.png')) return 'image/png';
+    if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+    if (lowerName.endsWith('.webp')) return 'image/webp';
+    return raw;
+  };
+
+  const handleUploadFile = async (file: File, targetView?: AppView) => {
+    const resolvedMime = resolveUploadMimeType(file);
     const allowed = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp'];
-    if (!allowed.includes(file.type)) {
+    if (!allowed.includes(resolvedMime)) {
       setErrorMsg('Please upload a PDF, PNG, JPG, or WebP invoice file.');
       return;
     }
@@ -457,11 +545,12 @@ export default function App() {
       const base64 = result.includes(',') ? result.split(',')[1] : result;
       await analyzeBase64Document({
         fileName: file.name,
-        mimeType: file.type,
+        mimeType: resolvedMime,
         base64,
         pdfUrl,
         blob: file,
         source: 'uploaded',
+        targetView,
       });
     };
     reader.onerror = () => {
@@ -481,6 +570,7 @@ export default function App() {
       pdfUrl,
       blob,
       source: 'sample',
+      targetView: fixture.scope === 'international' ? 'international' : 'workbench',
     });
   };
 
@@ -658,11 +748,34 @@ export default function App() {
     [invoices]
   );
 
+  const isIntlTheme = workspaceScope === 'international';
+
   return (
-    <div className="min-h-screen flex bg-[#F6F7F9] dark:bg-[#0A0D12] text-slate-900 dark:text-slate-100 transition-colors duration-300">
+    <div
+      data-workspace-scope={workspaceScope}
+      className={`workspace-shell min-h-screen flex ${
+        isIntlTheme
+          ? 'bg-[#EAF1F8] dark:bg-[#060E1B] text-slate-900 dark:text-slate-100'
+          : 'bg-[#F6F7F9] dark:bg-[#0A0D12] text-slate-900 dark:text-slate-100'
+      }`}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/pdf,image/png,image/jpeg,image/webp"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) {
+            handleUploadFile(file, activeView === 'international' ? 'international' : undefined);
+          }
+          e.target.value = '';
+        }}
+        className="hidden"
+      />
       <Sidebar
         activeView={activeView}
-        onSelectView={setActiveView}
+        workspaceScope={workspaceScope}
+        onSelectView={handleSelectView}
         language={language}
         onToggleLanguage={() => setLanguage((l) => (l === 'en' ? 'hi' : 'en'))}
         theme={theme}
@@ -706,11 +819,15 @@ export default function App() {
 
         <TopBar
           activeView={activeView}
+          workspaceScope={workspaceScope}
+          onSwitchScope={handleSwitchScope}
           activeInvoiceNumber={activeInvoice?.invoiceNumber}
           language={language}
           onOpenMobileNav={() => setMobileNavOpen(true)}
           onTriggerUpload={() => {
-            setActiveView('workbench');
+            if (activeView !== 'international') {
+              handleSelectView('workbench');
+            }
             window.setTimeout(() => fileInputRef.current?.click(), 50);
           }}
           onToggleCopilot={() => setCopilotOpen((o) => !o)}
@@ -718,19 +835,64 @@ export default function App() {
         />
 
         <main className="flex-1 p-5 sm:p-7 lg:p-9">
+          {activeView === 'dashboard' && (
+            <DashboardView
+              invoices={invoices}
+              language={language}
+              fxRates={fxRates}
+              fxLoading={fxLoading}
+              onRefreshFx={() => fetchLiveFx(true)}
+              onInspectInvoice={(inv) => {
+                setActiveInvoiceId(inv.id);
+                const sc = getInvoiceScope(inv);
+                setWorkspaceScope(sc);
+                setActiveView(sc === 'international' ? 'international' : 'workbench');
+              }}
+              onOpenScopeWorkspace={handleSwitchScope}
+            />
+          )}
+
           {activeView === 'workbench' && (
             <WorkbenchView
               activeInvoice={activeInvoice}
               isAnalyzing={isAnalyzing}
               errorMsg={errorMsg}
+              onDismissError={() => setErrorMsg(null)}
               language={language}
-              onUploadFile={handleUploadFile}
+              onUploadFile={(f) => handleUploadFile(f)}
               onRunSampleFixture={handleRunSampleFixture}
               onOverrideDecision={handleOverrideDecision}
               onAttachPdfUrl={handleAttachPdfUrl}
               onUpdateAuditNote={handleUpdateAuditNote}
-              onOpenDetailsTab={() => setActiveView('details')}
+              onOpenDetailsTab={() => handleSelectView('details')}
               fileInputRef={fileInputRef}
+            />
+          )}
+
+          {activeView === 'international' && (
+            <InternationalView
+              invoices={invoices}
+              activeInvoiceId={activeInvoice?.id || ''}
+              onSelectInvoiceId={setActiveInvoiceId}
+              language={language}
+              fxRates={fxRates}
+              fxLoading={fxLoading}
+              fxError={fxError}
+              onRefreshFx={() => fetchLiveFx(true)}
+              onUploadFile={(f) => handleUploadFile(f, 'international')}
+              onRunSampleFixture={handleRunSampleFixture}
+              onOpenInWorkbench={(inv) => {
+                setActiveInvoiceId(inv.id);
+                setWorkspaceScope(getInvoiceScope(inv));
+                setActiveView('workbench');
+              }}
+              onOpenDetails={(inv) => {
+                setActiveInvoiceId(inv.id);
+                setActiveView('details');
+              }}
+              isAnalyzing={isAnalyzing}
+              errorMsg={errorMsg}
+              onDismissError={() => setErrorMsg(null)}
             />
           )}
 
@@ -740,7 +902,7 @@ export default function App() {
               activeInvoice={activeInvoice}
               language={language}
               onSelectInvoiceId={setActiveInvoiceId}
-              onOpenInWorkbench={() => setActiveView('workbench')}
+              onOpenInWorkbench={() => handleSelectView('workbench')}
             />
           )}
 
@@ -750,10 +912,11 @@ export default function App() {
               language={language}
               onInspectInvoice={(inv) => {
                 setActiveInvoiceId(inv.id);
+                setWorkspaceScope(getInvoiceScope(inv));
                 setActiveView('workbench');
               }}
               onTriggerUpload={() => {
-                setActiveView('workbench');
+                handleSelectView('workbench');
                 window.setTimeout(() => fileInputRef.current?.click(), 50);
               }}
             />
@@ -781,6 +944,7 @@ export default function App() {
               quotaExceeded={quotaExceeded}
               onInspectInvoice={(inv) => {
                 setActiveInvoiceId(inv.id);
+                setWorkspaceScope(getInvoiceScope(inv));
                 setActiveView('workbench');
               }}
             />

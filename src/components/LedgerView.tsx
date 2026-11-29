@@ -61,6 +61,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       'DueDate',
       'PaymentTerms',
       'Category',
+      'Scope',
       'Currency',
       'Subtotal',
       'ComputedSubtotal',
@@ -68,6 +69,8 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       'DiscountAmount',
       'TotalAmount',
       'ExpectedTotal',
+      'FxRateToINR',
+      'ConvertedTotalINR',
       'ConfidenceOverall',
       'RuleChecksPassed',
       'RuleChecksFailed',
@@ -89,6 +92,12 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
       const effectiveDecision = inv.manualOverride || inv.decision;
       const reason =
         language === 'hi' ? inv.decisionReasonHi : inv.decisionReasonEn;
+      const scopeVal = inv.scope || (inv.currency !== 'INR' ? 'international' : 'national');
+      const fxRate = inv.currency !== 'INR' ? inv.fxConversion?.exchangeRate || '' : 1;
+      const totalInr =
+        inv.currency !== 'INR'
+          ? inv.fxConversion?.convertedTotalInr || ''
+          : inv.totalAmount;
 
       return [
         inv.id,
@@ -108,6 +117,7 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
         inv.dueDate,
         inv.paymentTerms,
         inv.category,
+        scopeVal,
         inv.currency,
         inv.subtotal,
         inv.computedSubtotal,
@@ -115,6 +125,8 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
         inv.discountAmount,
         inv.totalAmount,
         inv.expectedTotal,
+        fxRate,
+        totalInr,
         inv.confidenceScores.overall,
         passedCount,
         failedRules.length,
@@ -312,8 +324,15 @@ export const LedgerView: React.FC<LedgerViewProps> = ({
                       <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
                         {inv.issueDate || '-'}
                       </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                        {inv.currency} {inv.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                      <td className="py-2.5 px-4 text-right font-numeric font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        <div>
+                          {inv.currency} {inv.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </div>
+                        {inv.currency !== 'INR' && inv.fxConversion?.convertedTotalInr && (
+                          <div className="text-[10px] font-normal text-teal-700 dark:text-teal-400">
+                            INR {inv.fxConversion.convertedTotalInr.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
                         {inv.confidenceScores.overall}%

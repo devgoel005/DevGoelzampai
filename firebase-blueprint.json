@@ -147,6 +147,11 @@
           "enum": ["uploaded", "sample", "ledger"],
           "maxLength": 20
         },
+        "scope": {
+          "type": "string",
+          "enum": ["national", "international"],
+          "maxLength": 20
+        },
         "invoiceNumber": {
           "type": "string",
           "minLength": 1,
@@ -219,6 +224,9 @@
         },
         "expectedTotal": {
           "type": "number"
+        },
+        "fxConversion": {
+          "type": "object"
         },
         "lineItems": {
           "type": "array"

@@ -15,14 +15,17 @@ import {
   LogIn,
   LogOut,
   Cloud,
+  LayoutDashboard,
+  Globe2,
 } from 'lucide-react';
-import { AppView, Language, ThemeMode } from '../types/invoice';
+import { AppView, InvoiceScope, Language, ThemeMode } from '../types/invoice';
 import { t } from '../i18n/translations';
 import { SAMPLE_FIXTURES, SampleFixtureSpec } from '../utils/pdfGenerator';
 import { useAuth } from '../contexts/AuthContext';
 
 interface SidebarProps {
   activeView: AppView;
+  workspaceScope: InvoiceScope;
   onSelectView: (view: AppView) => void;
   language: Language;
   onToggleLanguage: () => void;
@@ -38,6 +41,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,
+  workspaceScope,
   onSelectView,
   language,
   onToggleLanguage,
@@ -53,6 +57,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const { user, authReady, authBusy, signInWithGoogle, signOutUser } = useAuth();
   const [avatarError, setAvatarError] = useState(false);
 
+  const isIntl = workspaceScope === 'international';
+
   const initials = (user?.displayName || user?.email || 'VL')
     .split(/\s+/)
     .filter(Boolean)
@@ -61,7 +67,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
     .join('') || 'VL';
 
   const navItems: Array<{ id: AppView; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'dashboard', label: t(language, 'navDashboard'), icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
     { id: 'workbench', label: t(language, 'navWorkbench'), icon: <FileSearch className="w-4 h-4 shrink-0" /> },
+    { id: 'international', label: t(language, 'navInternational'), icon: <Globe2 className="w-4 h-4 shrink-0" /> },
     { id: 'details', label: t(language, 'navDetails'), icon: <ClipboardList className="w-4 h-4 shrink-0" /> },
     {
       id: 'ledger',
@@ -75,19 +83,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-white/95 dark:bg-[#0E1219]/95 backdrop-blur-md border-r border-slate-200/80 dark:border-slate-800/80 text-slate-900 dark:text-slate-100 select-none transition-colors duration-300">
+    <div
+      className={`workspace-shell flex flex-col h-full backdrop-blur-md border-r select-none ${
+        isIntl
+          ? 'bg-[#F4F8FC]/95 dark:bg-[#081322]/95 border-teal-200/80 dark:border-teal-900/60 text-slate-900 dark:text-slate-100'
+          : 'bg-white/95 dark:bg-[#0E1219]/95 border-slate-200/80 dark:border-slate-800/80 text-slate-900 dark:text-slate-100'
+      }`}
+    >
       {/* Brand Zone */}
-      <div className="h-16 px-6 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
+      <div
+        className={`h-16 px-6 flex items-center justify-between border-b shrink-0 ${
+          isIntl
+            ? 'border-teal-200/80 dark:border-teal-900/60'
+            : 'border-slate-200/80 dark:border-slate-800/80'
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
-            onSelectView('workbench');
+            onSelectView('dashboard');
             onCloseMobile();
           }}
           className="flex items-center gap-2.5 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-md group"
         >
-          <span className="font-display text-xl font-semibold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-100 transition-transform duration-300 ease-editorial group-hover:translate-x-0.5">
-            Veri<em className="italic font-medium text-blue-600 dark:text-blue-400">Ledger</em>
+          <span className="font-display text-xl font-semibold tracking-tight whitespace-nowrap text-slate-900 dark:text-slate-100 transition-transform duration-300 ease-ios group-hover:translate-x-0.5">
+            Veri
+            <em
+              className={`italic font-medium transition-colors duration-300 ${
+                isIntl ? 'text-teal-700 dark:text-teal-300' : 'text-blue-600 dark:text-blue-400'
+              }`}
+            >
+              Ledger
+            </em>
           </span>
         </button>
         <button
@@ -113,9 +140,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   onSelectView(item.id);
                   onCloseMobile();
                 }}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-[13px] font-medium transition-all duration-200 ease-editorial active:scale-[0.98] whitespace-nowrap ${
+                className={`ios-press w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-[13px] font-medium whitespace-nowrap ${
                   active
-                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 shadow-xs'
+                    ? item.id === 'international' || isIntl
+                      ? 'bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950 shadow-xs'
+                      : 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
@@ -129,7 +158,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 {item.badge !== undefined && (
                   <span
                     className={`font-numeric text-xs font-semibold ${
-                      active ? 'text-amber-300 dark:text-amber-700' : 'text-amber-700 dark:text-amber-400'
+                      active ? 'text-amber-300 dark:text-amber-900' : 'text-amber-700 dark:text-amber-400'
                     }`}
                   >
                     {item.badge}

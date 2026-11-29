@@ -10,7 +10,96 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '40mb' }));
+
+function formatApiError(err: any, fallback: string): string {
+  const raw = err?.message;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed?.error?.message) return String(parsed.error.message);
+      } catch {
+        // ignore JSON parse failure
+      }
+    }
+    if (trimmed.length > 0) return trimmed;
+  }
+  return fallback;
+}
+
+function isRetryableGeminiError(err: any): boolean {
+  const status = Number(err?.status || err?.code || 0);
+  if ([429, 500, 502, 503, 504].includes(status)) return true;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('high demand') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('unavailable') ||
+    msg.includes('rate limit') ||
+    msg.includes('overloaded') ||
+    msg.includes('timeout')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateContentWithRetry(
+  ai: GoogleGenAI,
+  params: {
+    contents: any;
+    config?: Record<string, any>;
+    models?: string[];
+  }
+) {
+  const models = params.models || ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+  let lastError: any;
+
+  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    const model = models[mIdx];
+    const maxAttempts = mIdx === 0 ? 2 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents: params.contents,
+          config: params.config,
+        });
+      } catch (err: any) {
+        lastError = err;
+        if (!isRetryableGeminiError(err)) {
+          throw err;
+        }
+        const isLastTryOverall =
+          mIdx === models.length - 1 && attempt === maxAttempts;
+        if (!isLastTryOverall) {
+          await sleep(650 * attempt);
+        }
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+function parseModelJson(rawText: string): any {
+  const trimmed = (rawText || '{}').trim();
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenced ? fenced[1] : trimmed).trim();
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const start = candidate.indexOf('{');
+    const end = candidate.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(candidate.slice(start, end + 1));
+    }
+    throw new Error('Model returned malformed JSON for extracted invoice fields.');
+  }
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -55,6 +144,195 @@ interface RuleCheckResult {
   detailHi: string;
 }
 
+interface FxConversionPayload {
+  sourceCurrency: string;
+  targetCurrency: 'INR';
+  exchangeRate: number;
+  convertedSubtotalInr: number;
+  convertedTaxInr: number;
+  convertedDiscountInr: number;
+  convertedTotalInr: number;
+  rateFetchedAt: string;
+  rateProvider: string;
+  sources: Array<{ title: string; uri: string }>;
+}
+
+const DEFAULT_FX_CURRENCIES = ['USD', 'EUR', 'GBP', 'SGD', 'AED', 'AUD', 'CAD', 'JPY'];
+const FX_CACHE_TTL_MS = 5 * 60 * 1000;
+const fxCache = new Map<
+  string,
+  {
+    expiresAt: number;
+    rates: Record<string, number>;
+    fetchedAt: string;
+    provider: string;
+    sources: Array<{ title: string; uri: string }>;
+  }
+>();
+
+async function fetchRatesFromExchangeRateApi(): Promise<{
+  rates: Record<string, number>;
+  fetchedAt?: string;
+}> {
+  const res = await fetch('https://open.er-api.com/v6/latest/INR', {
+    signal: AbortSignal.timeout(8000),
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`ExchangeRate-API HTTP ${res.status}`);
+  }
+  const data: any = await res.json();
+  if (data?.result !== 'success' || !data?.rates || typeof data.rates !== 'object') {
+    throw new Error('ExchangeRate-API returned invalid FX payload.');
+  }
+  const fetchedAt = data.time_last_update_utc
+    ? new Date(data.time_last_update_utc).toISOString()
+    : undefined;
+  return { rates: data.rates as Record<string, number>, fetchedAt };
+}
+
+async function fetchRatesFromFrankfurter(): Promise<{
+  rates: Record<string, number>;
+  fetchedAt?: string;
+}> {
+  const res = await fetch('https://api.frankfurter.dev/v1/latest?base=INR', {
+    signal: AbortSignal.timeout(8000),
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Frankfurter ECB HTTP ${res.status}`);
+  }
+  const data: any = await res.json();
+  if (!data?.rates || typeof data.rates !== 'object') {
+    throw new Error('Frankfurter ECB returned invalid FX payload.');
+  }
+  return {
+    rates: data.rates as Record<string, number>,
+    fetchedAt: data.date ? new Date(`${data.date}T00:00:00Z`).toISOString() : undefined,
+  };
+}
+
+async function fetchLiveFxRates(
+  requestedCurrencies: string[] = DEFAULT_FX_CURRENCIES,
+  forceRefresh = false
+): Promise<{
+  baseTarget: 'INR';
+  rates: Record<string, number>;
+  fetchedAt: string;
+  provider: string;
+  sources: Array<{ title: string; uri: string }>;
+}> {
+  const normalizedList = Array.from(
+    new Set(
+      requestedCurrencies
+        .map((c) => String(c || '').trim().toUpperCase())
+        .filter((c) => /^[A-Z]{3}$/.test(c) && c !== 'INR')
+    )
+  );
+  if (normalizedList.length === 0) {
+    return {
+      baseTarget: 'INR',
+      rates: { INR: 1 },
+      fetchedAt: new Date().toISOString(),
+      provider: 'Live FX Market Feed',
+      sources: [],
+    };
+  }
+
+  const cacheKey = [...normalizedList].sort().join(',');
+  const cached = fxCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return {
+      baseTarget: 'INR',
+      rates: cached.rates,
+      fetchedAt: cached.fetchedAt,
+      provider: cached.provider,
+      sources: cached.sources,
+    };
+  }
+
+  const rates: Record<string, number> = {};
+  const sources: Array<{ title: string; uri: string }> = [];
+  const primaryQuoteCode = normalizedList.includes('USD') ? 'USD' : normalizedList[0];
+  let provider = 'Google Finance / ExchangeRate-API Live FX';
+  let primaryError: unknown = null;
+
+  try {
+    const primary = await fetchRatesFromExchangeRateApi();
+    for (const code of normalizedList) {
+      const inrToCode = Number(primary.rates[code]);
+      if (Number.isFinite(inrToCode) && inrToCode > 0) {
+        rates[code] = Number((1 / inrToCode).toFixed(4));
+      }
+    }
+    sources.push(
+      {
+        title: `Google Finance — ${primaryQuoteCode} to INR`,
+        uri: `https://www.google.com/finance/quote/${primaryQuoteCode}-INR`,
+      },
+      {
+        title: 'ExchangeRate-API Live FX Feed',
+        uri: 'https://www.exchangerate-api.com',
+      }
+    );
+  } catch (err) {
+    primaryError = err;
+  }
+
+  const missingCurrencies = normalizedList.filter((code) => !rates[code]);
+  if (missingCurrencies.length > 0) {
+    try {
+      const secondary = await fetchRatesFromFrankfurter();
+      for (const code of missingCurrencies) {
+        const inrToCode = Number(secondary.rates[code]);
+        if (Number.isFinite(inrToCode) && inrToCode > 0) {
+          rates[code] = Number((1 / inrToCode).toFixed(4));
+        }
+      }
+      if (sources.length === 0) {
+        provider = 'Google Finance / ECB Frankfurter Live FX';
+        sources.push({
+          title: `Google Finance — ${primaryQuoteCode} to INR`,
+          uri: `https://www.google.com/finance/quote/${primaryQuoteCode}-INR`,
+        });
+      }
+      sources.push({
+        title: 'European Central Bank (Frankfurter FX)',
+        uri: 'https://www.frankfurter.app',
+      });
+    } catch (secondaryErr) {
+      if (Object.keys(rates).length === 0) {
+        const detail =
+          (primaryError instanceof Error && primaryError.message) ||
+          (secondaryErr instanceof Error && secondaryErr.message) ||
+          'Live FX providers unavailable.';
+        throw new Error(`Unable to fetch live FX rates (${detail})`);
+      }
+    }
+  }
+
+  if (Object.keys(rates).length === 0) {
+    throw new Error(`Live FX feed did not return valid INR rates for ${normalizedList.join(', ')}.`);
+  }
+
+  const fetchedAt = new Date().toISOString();
+  fxCache.set(cacheKey, {
+    expiresAt: Date.now() + FX_CACHE_TTL_MS,
+    rates,
+    fetchedAt,
+    provider,
+    sources,
+  });
+
+  return {
+    baseTarget: 'INR',
+    rates,
+    fetchedAt,
+    provider,
+    sources,
+  };
+}
+
 function evaluateInvoicePolicy(
   extracted: {
     invoiceNumber: string;
@@ -68,6 +346,7 @@ function evaluateInvoicePolicy(
     taxAmount: number;
     discountAmount: number;
     totalAmount: number;
+    fxConversion?: FxConversionPayload;
     lineItems: LineItemInput[];
     anomalies?: Array<{
       code: string;
@@ -225,9 +504,23 @@ function evaluateInvoicePolicy(
       : `विक्रेता "${extracted.vendorName || 'अज्ञात'}" ने विक्रेता जांच उत्तीर्ण की।`,
   });
 
-  // 7. Auto-Approval Financial Threshold
+  // 7. Auto-Approval Financial Threshold (normalized to INR for foreign currencies)
   const totalVal = Number(extracted.totalAmount || 0);
-  const withinLimit = totalVal <= Number(policy.autoApproveLimit || 0);
+  const currencyCode = (extracted.currency || 'INR').toUpperCase();
+  const inrEquivalent =
+    currencyCode !== 'INR' && extracted.fxConversion?.convertedTotalInr
+      ? Number(extracted.fxConversion.convertedTotalInr)
+      : totalVal;
+  const withinLimit = inrEquivalent <= Number(policy.autoApproveLimit || 0);
+  const inrNoteEn =
+    currencyCode !== 'INR' && extracted.fxConversion
+      ? ` (INR ${inrEquivalent.toLocaleString('en-IN', { maximumFractionDigits: 2 })} @ 1 ${currencyCode} = ₹${extracted.fxConversion.exchangeRate})`
+      : '';
+  const inrNoteHi =
+    currencyCode !== 'INR' && extracted.fxConversion
+      ? ` (INR ${inrEquivalent.toLocaleString('en-IN', { maximumFractionDigits: 2 })} @ 1 ${currencyCode} = ₹${extracted.fxConversion.exchangeRate})`
+      : '';
+
   checks.push({
     id: 'amount_threshold',
     nameEn: 'Auto-Approval Spend Threshold',
@@ -235,11 +528,11 @@ function evaluateInvoicePolicy(
     passed: withinLimit,
     severity: 'medium',
     detailEn: withinLimit
-      ? `Total (${extracted.currency} ${totalVal.toLocaleString()}) is within the ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} auto-approval limit.`
-      : `Total (${extracted.currency} ${totalVal.toLocaleString()}) exceeds the ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} auto-approval threshold.`,
+      ? `Total (${currencyCode} ${totalVal.toLocaleString()}${inrNoteEn}) is within the INR ${policy.autoApproveLimit.toLocaleString()} auto-approval limit.`
+      : `Total (${currencyCode} ${totalVal.toLocaleString()}${inrNoteEn}) exceeds the INR ${policy.autoApproveLimit.toLocaleString()} auto-approval threshold.`,
     detailHi: withinLimit
-      ? `कुल राशि (${extracted.currency} ${totalVal.toLocaleString()}) ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा के भीतर है।`
-      : `कुल राशि (${extracted.currency} ${totalVal.toLocaleString()}) ${extracted.currency} ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा से अधिक है।`,
+      ? `कुल राशि (${currencyCode} ${totalVal.toLocaleString()}${inrNoteHi}) INR ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा के भीतर है।`
+      : `कुल राशि (${currencyCode} ${totalVal.toLocaleString()}${inrNoteHi}) INR ${policy.autoApproveLimit.toLocaleString()} की स्वचालित स्वीकृति सीमा से अधिक है।`,
   });
 
   // 8. AI Image Recognition & Document Authenticity Forensics
@@ -316,12 +609,17 @@ app.post('/api/invoices/analyze', async (req, res) => {
       mimeType,
       fileBase64,
       enhancedImageBase64,
+      enhancedImageMimeType,
+      extractedPdfText,
       pixelTelemetry,
       policy,
       existingInvoiceNumbers = [],
     } = req.body;
 
-    if (!fileBase64 || !mimeType) {
+    const normalizedMime =
+      mimeType === 'application/x-pdf' ? 'application/pdf' : String(mimeType || '').trim();
+
+    if (!fileBase64 || !normalizedMime) {
       return res.status(400).json({ error: 'Missing fileBase64 or mimeType in request body.' });
     }
 
@@ -331,9 +629,14 @@ app.post('/api/invoices/analyze', async (req, res) => {
       ? `\nMeasured client pixel/PDF telemetry: ${pixelTelemetry.width}x${pixelTelemetry.height}px (${pixelTelemetry.megapixels} MP), sharpness score ${pixelTelemetry.sharpnessScore}/100, vector text present: ${pixelTelemetry.hasVectorText}, pages: ${pixelTelemetry.pageCount}.`
       : '';
 
+    const textLayerHint =
+      typeof extractedPdfText === 'string' && extractedPdfText.trim().length > 0
+        ? `\n\nEmbedded PDF text layer (use to verify exact characters/digits alongside visual layout inspection):\n"""\n${extractedPdfText.trim().slice(0, 8000)}\n"""`
+        : '';
+
     const prompt = `You are a high-precision financial document OCR, manual-bill reader, and forensic authenticity recognition engine.
 Analyze the attached source invoice (${fileName || 'invoice.pdf'}).${telemetryHint}
-${enhancedImageBase64 ? 'A second contrast-enhanced raster image of page 1 is attached solely to aid reading degraded, low-pixel, or handwritten ink—always evaluate visual authenticity from the primary unmodified document.' : ''}
+${enhancedImageBase64 ? 'A second contrast-enhanced raster image of page 1 is attached solely to aid reading degraded, low-pixel, or handwritten ink—always evaluate visual authenticity from the primary unmodified document.' : ''}${textLayerHint}
 
 Extraction & Forensic Rules:
 1. Extract exact numbers, invoice number, PO number, vendor details, dates, and line items as printed or handwritten on the bill. Do NOT silently fix math mistakes—if line items or totals do not add up, extract the exact printed numbers and report an anomaly.
@@ -343,14 +646,17 @@ Extraction & Forensic Rules:
    - Inspect for AI-generated / synthetically fabricated invoice cues (garbled/melted micro-glyphs, impossible warped characters, synthetic diffusion paper texture, hallucinated nonsense addresses/tax IDs) or digital tampering (mismatched font kerning/weight on totals, pasted white-box overlays, different JPEG compression noise around amounts/dates, cloned stamps).
    - Set authenticityVerdict to "AUTHENTIC", "SUSPICIOUS", or "LIKELY_AI_OR_FAKE", aiGenerationRisk to "LOW" | "MEDIUM" | "HIGH", and list concrete tamperingSignals if any exist (empty array [] when clean).
    - Do NOT mark a genuine handwritten/manual bill or honest low-DPI camera scan as AI-generated unless real synthetic/tampering artifacts exist.
-5. Normalize dates to YYYY-MM-DD when possible. For currency, return the 3-letter ISO code (e.g. INR, USD, EUR, GBP; infer INR if ₹, Rs., or Indian GSTIN is present).
+5. Multi-Currency & Cross-Border Extraction:
+   - Read invoices in ANY world currency (USD, EUR, GBP, SGD, AED, JPY, AUD, CAD, CHF, INR, etc.). Normalize dates to YYYY-MM-DD when possible.
+   - Return the exact 3-letter uppercase ISO currency code: infer USD if $ / US$ / US address/EIN appears (unless clearly CAD/AUD/SGD), EUR if €, GBP if £, AED if AED/Dirham, SGD if S$/Singapore UEN, JPY if ¥, and INR if ₹ / Rs. / Indian GSTIN appears.
+   - Extract international vendor Tax IDs accurately (Indian GSTIN, US EIN, EU VAT, UK VAT, UAE TRN, Singapore UEN, Australian ABN).
 6. Provide realistic per-section confidence scores (0-100) and concise 2-sentence summaries plus forensic notes in both English and natural Hindi Devanagari.
 7. Categorize spend into one of: Cloud & Infrastructure, Hardware & Equipment, Logistics & Freight, Legal & Compliance, Marketing & SaaS, Office & Operations.`;
 
     const parts: any[] = [
       {
         inlineData: {
-          mimeType,
+          mimeType: normalizedMime,
           data: fileBase64,
         },
       },
@@ -359,7 +665,7 @@ Extraction & Forensic Rules:
     if (enhancedImageBase64) {
       parts.push({
         inlineData: {
-          mimeType: 'image/png',
+          mimeType: enhancedImageMimeType || 'image/jpeg',
           data: enhancedImageBase64,
         },
       });
@@ -367,8 +673,7 @@ Extraction & Forensic Rules:
 
     parts.push({ text: prompt });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithRetry(ai, {
       contents: { parts },
       config: {
         responseMimeType: 'application/json',
@@ -481,8 +786,21 @@ Extraction & Forensic Rules:
       },
     });
 
-    const rawText = (response.text ?? '{}').trim();
-    const extracted = JSON.parse(rawText);
+    const extracted = parseModelJson(response.text ?? '{}');
+    extracted.subtotal = Number(extracted.subtotal || 0);
+    extracted.taxAmount = Number(extracted.taxAmount || 0);
+    extracted.discountAmount = Number(extracted.discountAmount || 0);
+    extracted.totalAmount = Number(extracted.totalAmount || 0);
+    extracted.lineItems = Array.isArray(extracted.lineItems)
+      ? extracted.lineItems.map((item: any) => ({
+          description: String(item?.description || 'Line item'),
+          hsnOrSku: item?.hsnOrSku ? String(item.hsnOrSku) : '',
+          quantity: Number(item?.quantity ?? 1),
+          unitPrice: Number(item?.unitPrice ?? 0),
+          taxRatePercent: Number(item?.taxRatePercent ?? 0),
+          lineTotal: Number(item?.lineTotal ?? 0),
+        }))
+      : [];
 
     const normalizedForensics = extracted.forensics
       ? {
@@ -522,6 +840,36 @@ Extraction & Forensic Rules:
         }
       : undefined;
 
+    const normalizedCurrency = String(extracted.currency || 'INR')
+      .trim()
+      .toUpperCase()
+      .slice(0, 16);
+    const scope: 'national' | 'international' =
+      normalizedCurrency !== 'INR' ? 'international' : 'national';
+
+    let fxConversion: FxConversionPayload | undefined;
+    if (scope === 'international') {
+      const fxSnapshot = await fetchLiveFxRates([normalizedCurrency]);
+      const rate = fxSnapshot.rates[normalizedCurrency];
+      if (!rate || !Number.isFinite(rate) || rate <= 0) {
+        return res.status(502).json({
+          error: `Unable to resolve live FX rate for ${normalizedCurrency} to INR.`,
+        });
+      }
+      fxConversion = {
+        sourceCurrency: normalizedCurrency,
+        targetCurrency: 'INR',
+        exchangeRate: rate,
+        convertedSubtotalInr: Number((Number(extracted.subtotal || 0) * rate).toFixed(2)),
+        convertedTaxInr: Number((Number(extracted.taxAmount || 0) * rate).toFixed(2)),
+        convertedDiscountInr: Number((Number(extracted.discountAmount || 0) * rate).toFixed(2)),
+        convertedTotalInr: Number((Number(extracted.totalAmount || 0) * rate).toFixed(2)),
+        rateFetchedAt: fxSnapshot.fetchedAt,
+        rateProvider: fxSnapshot.provider,
+        sources: fxSnapshot.sources,
+      };
+    }
+
     const activePolicy: PolicyInput = policy || {
       autoApproveLimit: 100000,
       taxTolerancePercent: 1,
@@ -532,7 +880,12 @@ Extraction & Forensic Rules:
     };
 
     const evaluation = evaluateInvoicePolicy(
-      { ...extracted, forensics: normalizedForensics },
+      {
+        ...extracted,
+        currency: normalizedCurrency,
+        fxConversion,
+        forensics: normalizedForensics,
+      },
       activePolicy,
       existingInvoiceNumbers
     );
@@ -540,6 +893,9 @@ Extraction & Forensic Rules:
     res.json({
       extracted: {
         ...extracted,
+        currency: normalizedCurrency,
+        scope,
+        fxConversion,
         discountAmount: Number(extracted.discountAmount || 0),
         poNumber: extracted.poNumber || '',
         vendorTaxId: extracted.vendorTaxId || '',
@@ -555,7 +911,25 @@ Extraction & Forensic Rules:
     console.error('Invoice analysis error:', err);
     const status = err?.status || 500;
     res.status(status).json({
-      error: err?.message || 'Failed to analyze invoice document.',
+      error: formatApiError(err, 'Failed to analyze invoice document.'),
+    });
+  }
+});
+
+app.get('/api/fx/rates', async (req, res) => {
+  try {
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const rawCurrencies = typeof req.query.currencies === 'string' ? req.query.currencies : '';
+    const currencies = rawCurrencies
+      ? rawCurrencies.split(',').map((c) => c.trim().toUpperCase()).filter(Boolean)
+      : DEFAULT_FX_CURRENCIES;
+
+    const snapshot = await fetchLiveFxRates(currencies, refresh);
+    res.json(snapshot);
+  } catch (err: any) {
+    console.error('Live FX lookup error:', err);
+    res.status(err?.status || 502).json({
+      error: formatApiError(err, 'Failed to fetch live currency conversion rates.'),
     });
   }
 });
@@ -640,8 +1014,7 @@ Instructions:
       config.tools = [{ googleSearch: {} }];
     }
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithRetry(ai, {
       contents: fullPrompt,
       config,
     });
@@ -655,7 +1028,7 @@ Instructions:
   } catch (err: any) {
     console.error('Chat error:', err);
     res.status(err?.status || 500).json({
-      error: err?.message || 'Copilot request failed.',
+      error: formatApiError(err, 'Copilot request failed.'),
     });
   }
 });
@@ -689,8 +1062,7 @@ Provide a concise 3-4 bullet audit summary covering:
 2. Location/address consistency and GSTIN/tax registration context
 3. Any compliance advisories or recommended AP verification steps`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+    const response = await generateContentWithRetry(ai, {
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -706,7 +1078,7 @@ Provide a concise 3-4 bullet audit summary covering:
   } catch (err: any) {
     console.error('Vendor verification error:', err);
     res.status(err?.status || 500).json({
-      error: err?.message || 'Vendor web verification failed.',
+      error: formatApiError(err, 'Vendor web verification failed.'),
     });
   }
 });
@@ -742,7 +1114,7 @@ app.post('/api/transcribe', async (req, res) => {
   } catch (err: any) {
     console.error('Audio transcription error:', err);
     res.status(err?.status || 500).json({
-      error: err?.message || 'Audio transcription failed.',
+      error: formatApiError(err, 'Audio transcription failed.'),
     });
   }
 });

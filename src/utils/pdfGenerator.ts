@@ -3,6 +3,7 @@ import { InvoiceRecord } from '../types/invoice';
 
 export interface SampleFixtureSpec {
   id: string;
+  scope: 'national' | 'international';
   labelEn: string;
   labelHi: string;
   tagEn: string;
@@ -38,6 +39,7 @@ export interface SampleFixtureSpec {
 export const SAMPLE_FIXTURES: SampleFixtureSpec[] = [
   {
     id: 'fixture-clean-gst',
+    scope: 'national',
     labelEn: 'Clean GST Tax Invoice',
     labelHi: 'स्वच्छ GST टैक्स चालान',
     tagEn: 'Expected: Approve',
@@ -68,6 +70,7 @@ export const SAMPLE_FIXTURES: SampleFixtureSpec[] = [
   },
   {
     id: 'fixture-high-value',
+    scope: 'national',
     labelEn: 'High-Value Hardware Purchase',
     labelHi: 'उच्च-मूल्य हार्डवेयर खरीद',
     tagEn: 'Expected: Review',
@@ -97,6 +100,7 @@ export const SAMPLE_FIXTURES: SampleFixtureSpec[] = [
   },
   {
     id: 'fixture-math-mismatch',
+    scope: 'national',
     labelEn: 'Tax Mismatch & Missing PO',
     labelHi: 'गणित त्रुटि और गुम PO',
     tagEn: 'Expected: Reject',
@@ -127,6 +131,7 @@ export const SAMPLE_FIXTURES: SampleFixtureSpec[] = [
   },
   {
     id: 'fixture-manual-lowres',
+    scope: 'national',
     labelEn: 'Manual Handwritten Bill (Low-Pixel)',
     labelHi: 'हस्तलिखित बिल (कम पिक्सेल स्कैन)',
     tagEn: 'OCR + Forensics',
@@ -154,6 +159,65 @@ export const SAMPLE_FIXTURES: SampleFixtureSpec[] = [
     statedTotal: 15120,
     notes: 'Cash Memo #931 - Paid by Corporate Card / Stamp Verified',
     renderKind: 'manual-lowres',
+  },
+  {
+    id: 'fixture-intl-usd',
+    scope: 'international',
+    labelEn: 'US Cloud & AI Compute (USD)',
+    labelHi: 'US क्लाउड और AI कंप्यूट (USD)',
+    tagEn: 'USD -> INR Live FX',
+    tagHi: 'USD -> INR लाइव FX',
+    fileName: 'INV-INTL-2026-409-ApexSiliconUS.pdf',
+    invoiceNumber: 'INV-INTL-2026-409',
+    issueDate: '2026-11-27',
+    dueDate: '2026-12-27',
+    poNumber: 'PO-45018',
+    currency: 'USD',
+    vendorName: 'Apex Silicon Cloud Services Inc.',
+    vendorTaxId: '74-3910482',
+    vendorAddress: '401 Congress Ave, Austin, TX 78701, United States',
+    vendorEmail: 'ar@apexsilicon.com',
+    buyerName: 'VeriLedger Technologies Pvt Ltd',
+    buyerTaxId: '27AADCV9012K1Z4',
+    paymentTerms: 'Net 30 (USD Wire)',
+    items: [
+      { description: 'Enterprise Inference API Credits (US-East)', hsn: 'CLOUD-API', qty: 2, rate: 360, taxPct: 8 },
+      { description: 'Dedicated Zero-Retention Security Vault', hsn: 'SEC-VAULT', qty: 1, rate: 180, taxPct: 8 },
+    ],
+    statedSubtotal: 900,
+    statedTax: 72,
+    statedDiscount: 0,
+    statedTotal: 972,
+    notes: 'Billed in USD ($972.00). Convert to INR at live Google FX spot rate.',
+  },
+  {
+    id: 'fixture-intl-eur',
+    scope: 'international',
+    labelEn: 'EU SaaS Compliance Suite (EUR)',
+    labelHi: 'EU SaaS अनुपालन सूट (EUR)',
+    tagEn: 'EUR -> INR Live FX',
+    tagHi: 'EUR -> INR लाइव FX',
+    fileName: 'INV-INTL-2026-512-NordicFinTech.pdf',
+    invoiceNumber: 'INV-INTL-2026-512',
+    issueDate: '2026-11-28',
+    dueDate: '2026-12-28',
+    poNumber: 'PO-45044',
+    currency: 'EUR',
+    vendorName: 'Nordic FinTech Compliance GmbH',
+    vendorTaxId: 'DE312894015',
+    vendorAddress: 'Friedrichstrasse 114A, 10117 Berlin, Germany',
+    vendorEmail: 'billing@nordicfintech.eu',
+    buyerName: 'VeriLedger Technologies Pvt Ltd',
+    buyerTaxId: '27AADCV9012K1Z4',
+    paymentTerms: 'Net 30 (SEPA)',
+    items: [
+      { description: 'Cross-Border KYC & AML Sanctions Module', hsn: 'EU-AML-10', qty: 1, rate: 1400, taxPct: 19 },
+    ],
+    statedSubtotal: 1400,
+    statedTax: 266,
+    statedDiscount: 0,
+    statedTotal: 1666,
+    notes: 'Reverse-charge / German VAT 19% included. Billed in EUR.',
   },
 ];
 
@@ -450,6 +514,7 @@ export async function generateAuditCertificatePdf(inv: InvoiceRecord): Promise<B
 export async function generateHistoricalRecordPdf(inv: InvoiceRecord): Promise<string> {
   const spec: SampleFixtureSpec = {
     id: inv.id,
+    scope: inv.scope || (inv.currency !== 'INR' ? 'international' : 'national'),
     labelEn: inv.invoiceNumber,
     labelHi: inv.invoiceNumber,
     tagEn: inv.decision,

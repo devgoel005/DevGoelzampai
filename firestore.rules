@@ -188,6 +188,57 @@ service cloud.firestore {
         && (!('pixelTelemetry' in forensics) || isValidPixelTelemetry(forensics.pixelTelemetry));
     }
 
+    function isValidFxConversion(fx) {
+      return fx is map
+        && fx.keys().hasAll([
+          'sourceCurrency',
+          'targetCurrency',
+          'exchangeRate',
+          'convertedSubtotalInr',
+          'convertedTaxInr',
+          'convertedDiscountInr',
+          'convertedTotalInr',
+          'rateFetchedAt',
+          'rateProvider'
+        ])
+        && fx.keys().hasOnly([
+          'sourceCurrency',
+          'targetCurrency',
+          'exchangeRate',
+          'convertedSubtotalInr',
+          'convertedTaxInr',
+          'convertedDiscountInr',
+          'convertedTotalInr',
+          'rateFetchedAt',
+          'rateProvider',
+          'sources'
+        ])
+        && fx.sourceCurrency is string && fx.sourceCurrency.size() >= 1 && fx.sourceCurrency.size() <= 16
+        && fx.targetCurrency is string && fx.targetCurrency == 'INR'
+        && fx.exchangeRate is number && fx.exchangeRate > 0 && fx.exchangeRate <= 1000000
+        && fx.convertedSubtotalInr is number
+        && fx.convertedTaxInr is number
+        && fx.convertedDiscountInr is number
+        && fx.convertedTotalInr is number
+        && fx.rateFetchedAt is string && fx.rateFetchedAt.size() >= 1 && fx.rateFetchedAt.size() <= 64
+        && fx.rateProvider is string && fx.rateProvider.size() >= 1 && fx.rateProvider.size() <= 120
+        && (
+          !('sources' in fx)
+          || (
+            fx.sources is list
+            && fx.sources.size() <= 10
+            && (
+              fx.sources.size() == 0
+              || (
+                fx.sources[0] is map
+                && fx.sources[0].title is string && fx.sources[0].title.size() <= 300
+                && fx.sources[0].uri is string && fx.sources[0].uri.size() <= 500
+              )
+            )
+          )
+        );
+    }
+
     function isValidInvoice(data) {
       return data.keys().hasAll([
           'id',
@@ -236,6 +287,7 @@ service cloud.firestore {
           'uploadedAt',
           'processingMs',
           'source',
+          'scope',
           'invoiceNumber',
           'issueDate',
           'dueDate',
@@ -255,6 +307,7 @@ service cloud.firestore {
           'totalAmount',
           'computedSubtotal',
           'expectedTotal',
+          'fxConversion',
           'lineItems',
           'confidenceScores',
           'anomalies',
@@ -280,6 +333,7 @@ service cloud.firestore {
         && data.processingMs is number && data.processingMs >= 0 && data.processingMs <= 600000
         && data.source is string && data.source.size() <= 20
         && data.source in ['uploaded', 'sample', 'ledger']
+        && (!('scope' in data) || (data.scope is string && data.scope.size() <= 20 && data.scope in ['national', 'international']))
         && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 100
         && data.issueDate is string && data.issueDate.size() <= 40
         && data.dueDate is string && data.dueDate.size() <= 40
@@ -299,6 +353,7 @@ service cloud.firestore {
         && data.totalAmount is number
         && data.computedSubtotal is number
         && data.expectedTotal is number
+        && (!('fxConversion' in data) || isValidFxConversion(data.fxConversion))
         && data.lineItems is list && data.lineItems.size() <= 50
         && (data.lineItems.size() == 0 || (data.lineItems[0] is map && data.lineItems[0].description is string && data.lineItems[0].description.size() <= 300))
         && isValidConfidenceScores(data.confidenceScores)

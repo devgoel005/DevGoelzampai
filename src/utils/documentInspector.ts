@@ -7,6 +7,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 export interface DocumentInspectionOutput {
   telemetry: ImagePixelTelemetry;
   enhancedImageBase64?: string;
+  enhancedImageMimeType?: string;
+  extractedPdfText?: string;
 }
 
 function computeSharpnessScore(canvas: HTMLCanvasElement): number {
@@ -57,22 +59,30 @@ function computeSharpnessScore(canvas: HTMLCanvasElement): number {
   return Math.max(5, normalized);
 }
 
-function createContrastEnhancedBase64(sourceCanvas: HTMLCanvasElement): string {
+function createContrastEnhancedBase64(sourceCanvas: HTMLCanvasElement): {
+  base64: string;
+  mimeType: string;
+} {
   const out = document.createElement('canvas');
-  const targetW = Math.max(sourceCanvas.width, 1200);
+  const targetW = Math.min(1600, Math.max(sourceCanvas.width, 1100));
   const scale = targetW / Math.max(1, sourceCanvas.width);
-  out.width = Math.min(2000, Math.round(sourceCanvas.width * scale));
-  out.height = Math.min(2800, Math.round(sourceCanvas.height * scale));
+  out.width = Math.min(1600, Math.round(sourceCanvas.width * scale));
+  out.height = Math.min(2200, Math.round(sourceCanvas.height * scale));
   const ctx = out.getContext('2d');
-  if (!ctx) return '';
+  if (!ctx) return { base64: '', mimeType: 'image/jpeg' };
 
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, out.width, out.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.filter = 'contrast(1.32) brightness(1.04) grayscale(0.2)';
+  ctx.filter = 'contrast(1.28) brightness(1.03) grayscale(0.15)';
   ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
 
-  const dataUrl = out.toDataURL('image/png');
-  return dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const dataUrl = out.toDataURL('image/jpeg', 0.86);
+  return {
+    base64: dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl,
+    mimeType: 'image/jpeg',
+  };
 }
 
 export async function inspectUploadedDocument(
@@ -101,6 +111,8 @@ export async function inspectUploadedDocument(
         const megapixels = Number(((canvas.width * canvas.height) / 1_000_000).toFixed(2));
         const isLowPixel = canvas.width < 900 || canvas.height < 900 || sharpnessScore < 32;
 
+        const enhanced = isLowPixel ? createContrastEnhancedBase64(canvas) : undefined;
+
         return {
           telemetry: {
             width: canvas.width,
@@ -111,7 +123,8 @@ export async function inspectUploadedDocument(
             pageCount: 1,
             isLowPixel,
           },
-          enhancedImageBase64: isLowPixel ? createContrastEnhancedBase64(canvas) : undefined,
+          enhancedImageBase64: enhanced?.base64 || undefined,
+          enhancedImageMimeType: enhanced?.base64 ? enhanced.mimeType : undefined,
         };
       } finally {
         URL.revokeObjectURL(url);
@@ -120,15 +133,32 @@ export async function inspectUploadedDocument(
 
     if (mimeType === 'application/pdf') {
       const buffer = await blob.arrayBuffer();
-      const loadingTask = pdfjsLib.getDocument({ data: buffer });
+      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
       try {
         const pdf = await loadingTask.promise;
         const page = await pdf.getPage(1);
         const textContent = await page.getTextContent();
-        const nonEmptyStrings = textContent.items.filter(
-          (item: any) => typeof item?.str === 'string' && item.str.trim().length > 0
-        );
-        const hasVectorText = nonEmptyStrings.length >= 6;
+        const nonEmptyStrings = textContent.items
+          .map((item: any) => (typeof item?.str === 'string' ? item.str.trim() : ''))
+          .filter((s: string) => s.length > 0);
+        const hasVectorText = nonEmptyStrings.length >= 4;
+
+        let extractedPdfText = '';
+        if (hasVectorText) {
+          const textChunks: string[] = [nonEmptyStrings.join(' ')];
+          const maxPagesForText = Math.min(pdf.numPages, 3);
+          for (let p = 2; p <= maxPagesForText; p++) {
+            const nextPage = await pdf.getPage(p);
+            const nextText = await nextPage.getTextContent();
+            const pageStrings = nextText.items
+              .map((item: any) => (typeof item?.str === 'string' ? item.str.trim() : ''))
+              .filter((s: string) => s.length > 0);
+            if (pageStrings.length > 0) {
+              textChunks.push(pageStrings.join(' '));
+            }
+          }
+          extractedPdfText = textChunks.join('\n').slice(0, 8000);
+        }
 
         // Render page 1 at native-ish scale 1.5 to inspect visual sharpness & pixel density
         const viewport = page.getViewport({ scale: 1.5 });
@@ -142,6 +172,7 @@ export async function inspectUploadedDocument(
         const sharpnessScore = computeSharpnessScore(canvas);
         const megapixels = Number(((canvas.width * canvas.height) / 1_000_000).toFixed(2));
         const isLowPixel = !hasVectorText && sharpnessScore < 42;
+        const enhanced = !hasVectorText ? createContrastEnhancedBase64(canvas) : undefined;
 
         return {
           telemetry: {
@@ -154,7 +185,9 @@ export async function inspectUploadedDocument(
             isLowPixel,
           },
           // Provide contrast-enhanced page 1 raster whenever PDF is scanned/non-vector for manual/low-res legibility
-          enhancedImageBase64: !hasVectorText ? createContrastEnhancedBase64(canvas) : undefined,
+          enhancedImageBase64: enhanced?.base64 || undefined,
+          enhancedImageMimeType: enhanced?.base64 ? enhanced.mimeType : undefined,
+          extractedPdfText: extractedPdfText || undefined,
         };
       } finally {
         loadingTask.destroy().catch(() => {});

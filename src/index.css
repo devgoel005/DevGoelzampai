@@ -8,6 +8,7 @@
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
     --font-numeric: 'Space Grotesk', 'Noto Sans Devanagari', system-ui, sans-serif;
     --ease-editorial: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
   }
 
   html {
@@ -44,20 +45,52 @@
 @keyframes viewEnter {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(10px) scale(0.992);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scale(1);
   }
 }
 
 .animate-view-enter {
-  animation: viewEnter 340ms var(--ease-editorial) both;
+  animation: viewEnter 380ms var(--ease-ios) both;
 }
 
 .ease-editorial {
   transition-timing-function: var(--ease-editorial);
+}
+
+.ease-ios {
+  transition-timing-function: var(--ease-ios);
+}
+
+/* Silky iPhone iOS-inspired workspace surface & contrast transitions */
+.workspace-shell {
+  transition:
+    background-color 420ms var(--ease-ios),
+    color 320ms var(--ease-ios),
+    border-color 360ms var(--ease-ios);
+}
+
+.ios-card {
+  transition:
+    transform 340ms var(--ease-ios),
+    background-color 360ms var(--ease-ios),
+    border-color 360ms var(--ease-ios),
+    box-shadow 360ms var(--ease-ios);
+}
+
+.ios-press {
+  transition:
+    transform 220ms var(--ease-ios),
+    background-color 240ms var(--ease-ios),
+    border-color 240ms var(--ease-ios),
+    opacity 220ms var(--ease-ios);
+}
+
+.ios-press:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 @media (prefers-reduced-motion: reduce) {

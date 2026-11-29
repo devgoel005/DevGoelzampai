@@ -42,6 +42,7 @@ interface WorkbenchViewProps {
   activeInvoice: InvoiceRecord | null;
   isAnalyzing: boolean;
   errorMsg: string | null;
+  onDismissError?: () => void;
   language: Language;
   onUploadFile: (file: File) => void;
   onRunSampleFixture: (fixture: SampleFixtureSpec) => void;
@@ -58,6 +59,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
   activeInvoice,
   isAnalyzing,
   errorMsg,
+  onDismissError,
   language,
   onUploadFile,
   onRunSampleFixture,
@@ -221,17 +223,7 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
 
   return (
     <div className="max-w-[1440px] mx-auto space-y-6 animate-view-enter">
-      {/* Hidden shared upload inputs */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="application/pdf,image/png,image/jpeg,image/webp"
-        onChange={(e) => {
-          handleFiles(e.target.files);
-          e.target.value = '';
-        }}
-        className="hidden"
-      />
+      {/* Hidden dropzone upload input */}
       <input
         ref={dropInputRef}
         type="file"
@@ -338,13 +330,25 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
       {errorMsg && (
         <div
           role="alert"
-          className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 flex items-start gap-3 text-sm text-red-800 dark:text-red-300 animate-view-enter"
+          className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 flex items-start justify-between gap-3 text-sm text-red-800 dark:text-red-300 animate-view-enter"
         >
-          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
-          <div>
-            <div className="font-semibold">{t(language, 'errorBannerTitle')}</div>
-            <div className="text-xs mt-0.5">{errorMsg}</div>
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-600 dark:text-red-400" />
+            <div>
+              <div className="font-semibold">{t(language, 'errorBannerTitle')}</div>
+              <div className="text-xs mt-0.5">{errorMsg}</div>
+            </div>
           </div>
+          {onDismissError && (
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="Dismiss error"
+              className="text-xs font-medium text-red-700 dark:text-red-300 hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
@@ -460,10 +464,15 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                     </div>
 
                     <div className="sm:text-right shrink-0">
-                      <div className="font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                      <div className="font-numeric text-xl font-bold text-slate-900 dark:text-slate-100">
                         {activeInvoice.currency} {activeInvoice.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                       </div>
-                      <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 mt-0.5">
+                      {activeInvoice.fxConversion && activeInvoice.currency !== 'INR' && (
+                        <div className="font-numeric text-xs font-semibold text-teal-700 dark:text-teal-300 mt-0.5">
+                          ≈ INR {activeInvoice.fxConversion.convertedTotalInr.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (@ ₹{activeInvoice.fxConversion.exchangeRate.toFixed(2)})
+                        </div>
+                      )}
+                      <div className="text-xs font-numeric text-slate-500 dark:text-slate-400 mt-0.5">
                         {t(language, 'confidenceOverall')}: {activeInvoice.confidenceScores.overall}%
                         {activeInvoice.forensics && (
                           <>
@@ -692,9 +701,14 @@ export const WorkbenchView: React.FC<WorkbenchViewProps> = ({
                       ].map(([label, val], idx) => (
                         <div key={idx}>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">{label}</div>
-                          <div className="mt-1 font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                          <div className="mt-1 font-numeric text-sm font-semibold text-slate-900 dark:text-slate-100">
                             {activeInvoice.currency} {Number(val).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                           </div>
+                          {activeInvoice.fxConversion && activeInvoice.currency !== 'INR' && (
+                            <div className="text-[11px] font-numeric text-teal-700 dark:text-teal-400 mt-0.5">
+                              INR {(Number(val) * activeInvoice.fxConversion.exchangeRate).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

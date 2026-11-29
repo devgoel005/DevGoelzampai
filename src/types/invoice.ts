@@ -1,5 +1,14 @@
 export type DecisionStatus = 'APPROVE' | 'REVIEW' | 'REJECT';
-export type AppView = 'workbench' | 'details' | 'ledger' | 'policy' | 'analytics' | 'map';
+export type AppView =
+  | 'dashboard'
+  | 'workbench'
+  | 'international'
+  | 'details'
+  | 'ledger'
+  | 'policy'
+  | 'analytics'
+  | 'map';
+export type InvoiceScope = 'national' | 'international';
 export type Language = 'en' | 'hi';
 export type ThemeMode = 'light' | 'dark';
 
@@ -35,6 +44,27 @@ export interface DocumentForensics {
 export interface GroundingSource {
   title: string;
   uri: string;
+}
+
+export interface FxConversionInfo {
+  sourceCurrency: string;
+  targetCurrency: 'INR';
+  exchangeRate: number;
+  convertedSubtotalInr: number;
+  convertedTaxInr: number;
+  convertedDiscountInr: number;
+  convertedTotalInr: number;
+  rateFetchedAt: string;
+  rateProvider: string;
+  sources?: GroundingSource[];
+}
+
+export interface FxRatesSnapshot {
+  baseTarget: 'INR';
+  rates: Record<string, number>;
+  fetchedAt: string;
+  provider: string;
+  sources: GroundingSource[];
 }
 
 export interface VendorVerificationResult {
@@ -94,6 +124,7 @@ export interface InvoiceRecord {
   uploadedAt: string;
   processingMs: number;
   source: 'uploaded' | 'sample' | 'ledger';
+  scope?: InvoiceScope;
   invoiceNumber: string;
   issueDate: string;
   dueDate: string;
@@ -113,6 +144,7 @@ export interface InvoiceRecord {
   totalAmount: number;
   computedSubtotal: number;
   expectedTotal: number;
+  fxConversion?: FxConversionInfo;
   lineItems: LineItem[];
   confidenceScores: ConfidenceScores;
   anomalies: DocumentAnomaly[];

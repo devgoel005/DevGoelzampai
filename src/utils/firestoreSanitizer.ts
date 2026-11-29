@@ -2,6 +2,7 @@ import { serverTimestamp } from 'firebase/firestore';
 import {
   DecisionStatus,
   DocumentForensics,
+  FxConversionInfo,
   InvoiceRecord,
   PolicyConfig,
 } from '../types/invoice';
@@ -171,6 +172,32 @@ function sanitizeForensics(forensics: DocumentForensics): Record<string, unknown
   return result;
 }
 
+function sanitizeFxConversion(fx: FxConversionInfo): Record<string, unknown> {
+  const result: Record<string, unknown> = {
+    sourceCurrency: nonEmptyString(fx.sourceCurrency, 16, 'USD'),
+    targetCurrency: 'INR',
+    exchangeRate: clampNumber(fx.exchangeRate, 0.0001, 1_000_000, 1),
+    convertedSubtotalInr: clampNumber(fx.convertedSubtotalInr, -1e12, 1e12, 0),
+    convertedTaxInr: clampNumber(fx.convertedTaxInr, -1e12, 1e12, 0),
+    convertedDiscountInr: clampNumber(fx.convertedDiscountInr, -1e12, 1e12, 0),
+    convertedTotalInr: clampNumber(fx.convertedTotalInr, -1e12, 1e12, 0),
+    rateFetchedAt: nonEmptyString(fx.rateFetchedAt, 64, new Date().toISOString()),
+    rateProvider: nonEmptyString(fx.rateProvider, 120, 'Google Search Live FX'),
+  };
+
+  if (Array.isArray(fx.sources) && fx.sources.length > 0) {
+    result.sources = fx.sources
+      .filter((s) => s && typeof s.uri === 'string' && s.uri.startsWith('http'))
+      .slice(0, 10)
+      .map((s) => ({
+        title: nonEmptyString(s.title, 300, 'Google FX Source'),
+        uri: nonEmptyString(s.uri, 500, 'https://www.google.com'),
+      }));
+  }
+
+  return result;
+}
+
 export function sanitizeInvoiceForCreate(record: InvoiceRecord, ownerId: string) {
   const safeId = sanitizeId(record.id, 'inv');
   const safeOwner = sanitizeId(ownerId, 'user');
@@ -179,6 +206,13 @@ export function sanitizeInvoiceForCreate(record: InvoiceRecord, ownerId: string)
     : 'application/pdf';
   const source = ALLOWED_SOURCES.has(record.source) ? record.source : 'uploaded';
   const decision = ALLOWED_DECISIONS.has(record.decision) ? record.decision : 'REVIEW';
+  const currency = nonEmptyString(record.currency, 16, 'INR').toUpperCase();
+  const scope =
+    record.scope === 'international' || record.scope === 'national'
+      ? record.scope
+      : currency !== 'INR'
+        ? 'international'
+        : 'national';
 
   const payload: Record<string, unknown> = {
     id: safeId,
@@ -188,11 +222,12 @@ export function sanitizeInvoiceForCreate(record: InvoiceRecord, ownerId: string)
     uploadedAt: nonEmptyString(record.uploadedAt, 64, new Date().toISOString()),
     processingMs: clampNumber(record.processingMs, 0, 600000, 0),
     source,
+    scope,
     invoiceNumber: nonEmptyString(record.invoiceNumber, 100, safeId),
     issueDate: clipString(record.issueDate, 40, ''),
     dueDate: clipString(record.dueDate, 40, ''),
     poNumber: clipString(record.poNumber, 100, ''),
-    currency: nonEmptyString(record.currency, 16, 'INR'),
+    currency,
     vendorName: nonEmptyString(record.vendorName, 200, 'Unknown Vendor'),
     vendorTaxId: clipString(record.vendorTaxId, 64, ''),
     vendorAddress: clipString(record.vendorAddress, 300, ''),
@@ -252,6 +287,9 @@ export function sanitizeInvoiceForCreate(record: InvoiceRecord, ownerId: string)
     updatedAt: serverTimestamp(),
   };
 
+  if (record.fxConversion) {
+    payload.fxConversion = sanitizeFxConversion(record.fxConversion);
+  }
   if (record.forensics) {
     payload.forensics = sanitizeForensics(record.forensics);
   }

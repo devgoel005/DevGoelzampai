@@ -11,8 +11,13 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ invoices, language
   const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
   const [hoveredSlice, setHoveredSlice] = useState<string | null>(null);
 
+  const getInrAmt = (inv: InvoiceRecord) =>
+    inv.currency !== 'INR' && inv.fxConversion?.convertedTotalInr
+      ? inv.fxConversion.convertedTotalInr
+      : inv.totalAmount;
+
   const metrics = useMemo(() => {
-    const totalVolume = invoices.reduce((sum, i) => sum + i.totalAmount, 0);
+    const totalVolume = invoices.reduce((sum, i) => sum + getInrAmt(i), 0);
     const approved = invoices.filter((i) => (i.manualOverride || i.decision) === 'APPROVE');
     const review = invoices.filter((i) => (i.manualOverride || i.decision) === 'REVIEW');
     const rejected = invoices.filter((i) => (i.manualOverride || i.decision) === 'REJECT');
@@ -41,10 +46,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ invoices, language
       const m = (inv.issueDate || inv.uploadedAt).slice(0, 7) || '2026-11';
       const entry = map.get(m) || { month: m, approved: 0, review: 0, rejected: 0, total: 0 };
       const st = inv.manualOverride || inv.decision;
-      if (st === 'APPROVE') entry.approved += inv.totalAmount;
-      else if (st === 'REVIEW') entry.review += inv.totalAmount;
-      else entry.rejected += inv.totalAmount;
-      entry.total += inv.totalAmount;
+      const inrVal = getInrAmt(inv);
+      if (st === 'APPROVE') entry.approved += inrVal;
+      else if (st === 'REVIEW') entry.review += inrVal;
+      else entry.rejected += inrVal;
+      entry.total += inrVal;
       map.set(m, entry);
     }
     return Array.from(map.values()).sort((a, b) => a.month.localeCompare(b.month));
@@ -53,7 +59,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({ invoices, language
   const categoryData = useMemo(() => {
     const map = new Map<string, number>();
     for (const inv of invoices) {
-      map.set(inv.category, (map.get(inv.category) || 0) + inv.totalAmount);
+      map.set(inv.category, (map.get(inv.category) || 0) + getInrAmt(inv));
     }
     return Array.from(map.entries())
       .map(([category, amount]) => ({ category, amount }))
